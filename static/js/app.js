@@ -87,7 +87,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   // ── Auto-dismiss flash alerts ──
   setTimeout(function () {
-    document.querySelectorAll('.alert').forEach(function (el) {
+    document.querySelectorAll('.alert:not([data-persist])').forEach(function (el) {
       el.style.transition = 'opacity .4s';
       el.style.opacity = '0';
       setTimeout(() => el.remove(), 400);
@@ -254,7 +254,7 @@ document.addEventListener('DOMContentLoaded', function () {
 });
 
 // Turns every plain <select data-refdata="drivers|vehicles|franchise_vehicles">
-// into a type-to-filter combobox, so a fleet with a long driver/vehicle list
+// (or any <select data-searchable>) into a type-to-filter combobox, so a fleet with a long driver/vehicle list
 // doesn't force scrolling through a native dropdown. The original <select> is
 // kept in the DOM (invisible, overlaid) so form submission, `required`
 // validation, and offline.js's repopulateSelects() all keep working exactly
@@ -341,7 +341,7 @@ function initLineItems() {
 }
 
 function enhanceSearchableSelects() {
-  document.querySelectorAll('select[data-refdata="drivers"], select[data-refdata="vehicles"], select[data-refdata="franchise_vehicles"]').forEach(function (select) {
+  document.querySelectorAll('select[data-refdata="drivers"], select[data-refdata="vehicles"], select[data-refdata="franchise_vehicles"], select[data-searchable]').forEach(function (select) {
     if (select.dataset.searchEnhanced) return;
     select.dataset.searchEnhanced = '1';
     buildSearchableSelect(select);

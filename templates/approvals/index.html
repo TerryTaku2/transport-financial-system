@@ -1,0 +1,132 @@
+{% extends 'base.html' %}
+{% block title %}Approvals{% endblock %}
+{% block page_title %}Approvals{% endblock %}
+
+{% macro posting_lines(p) %}
+  {% set data = p.summary_data %}
+  <div class="form-hint" style="margin:0 0 4px;">
+    {% for label, value in data.get('details', []) %}<strong>{{ label }}:</strong> {{ value }}{% if not loop.last %} &middot; {% endif %}{% endfor %}
+  </div>
+  <ul style="margin:0;padding-left:18px;">
+    {% for line in data.get('lines', []) %}
+    <li>{{ line.label }}{% if line.description %} — {{ line.description }}{% endif %}: <strong>{{ line.amount|currency }}</strong></li>
+    {% endfor %}
+  </ul>
+{% endmacro %}
+
+{% macro status_badge(p) %}
+  {% if p.status == 'pending' %}<span class="badge badge-amber">Awaiting approval</span>
+  {% elif p.status == 'approved' %}<span class="badge badge-green">Approved</span>
+  {% elif p.status == 'rejected' %}<span class="badge badge-red">Rejected</span>
+  {% else %}<span class="badge badge-gray">Withdrawn</span>{% endif %}
+{% endmacro %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Approvals</h1>
+    <div class="subtitle">Expenses and store purchases are only saved once a second user approves them. Nothing below affects the books or stock until then.</div>
+  </div>
+</div>
+
+<div class="card mb-24">
+  <div class="card-header"><h3>Awaiting Your Approval ({{ to_review|length }})</h3></div>
+  {% if to_review %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Submitted</th><th>Type</th><th>By</th><th>Details</th><th class="text-right">Total</th><th style="min-width:220px;"></th></tr>
+      </thead>
+      <tbody>
+        {% for p in to_review %}
+        <tr>
+          <td>{{ p.submitted_at.strftime('%Y-%m-%d %H:%M') if p.submitted_at }}</td>
+          <td>{{ p.kind_label }}</td>
+          <td>{{ p.submitter.username if p.submitter else '—' }}</td>
+          <td>{{ posting_lines(p) }}</td>
+          <td class="text-right"><strong>{{ p.total_amount|currency }}</strong></td>
+          <td>
+            <form method="POST" style="display:flex;flex-direction:column;gap:6px;margin:0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <input type="text" name="note" maxlength="500" placeholder="Note (optional, shown to the submitter)">
+              <div class="actions">
+                <button type="submit" formaction="{{ url_for('approval_approve', pid=p.id) }}" class="btn btn-primary btn-xs"><i data-feather="check"></i> Approve &amp; Save</button>
+                <button type="submit" formaction="{{ url_for('approval_reject', pid=p.id) }}" class="btn btn-danger btn-xs"><i data-feather="x"></i> Reject</button>
+              </div>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty-state"><p>Nothing waiting for you to approve.</p></div>
+  {% endif %}
+</div>
+
+<div class="card mb-24">
+  <div class="card-header"><h3>My Submissions</h3></div>
+  {% if mine %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Submitted</th><th>Type</th><th>Details</th><th class="text-right">Total</th><th>Status</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for p in mine %}
+        <tr>
+          <td>{{ p.submitted_at.strftime('%Y-%m-%d %H:%M') if p.submitted_at }}</td>
+          <td>{{ p.kind_label }}</td>
+          <td>{{ posting_lines(p) }}</td>
+          <td class="text-right">{{ p.total_amount|currency }}</td>
+          <td>
+            {{ status_badge(p) }}
+            {% if p.reviewer %}<div class="form-hint" style="margin:2px 0 0;">by {{ p.reviewer.username }}{% if p.review_note %}: "{{ p.review_note }}"{% endif %}</div>{% endif %}
+          </td>
+          <td>
+            {% if p.status == 'pending' %}
+            <form method="POST" action="{{ url_for('approval_cancel', pid=p.id) }}" data-confirm="Withdraw this submission? Nothing will be saved." style="margin:0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="btn btn-outline btn-xs">Withdraw</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty-state"><p>You have not submitted anything for approval.</p></div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <div class="card-header"><h3>Recently Reviewed</h3></div>
+  {% if history %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Reviewed</th><th>Type</th><th>Submitted By</th><th>Reviewed By</th><th>Details</th><th class="text-right">Total</th><th>Status</th></tr>
+      </thead>
+      <tbody>
+        {% for p in history %}
+        <tr>
+          <td>{{ p.reviewed_at.strftime('%Y-%m-%d %H:%M') if p.reviewed_at }}</td>
+          <td>{{ p.kind_label }}</td>
+          <td>{{ p.submitter.username if p.submitter else '—' }}</td>
+          <td>{{ p.reviewer.username if p.reviewer else '—' }}</td>
+          <td>{{ posting_lines(p) }}{% if p.review_note %}<div class="form-hint" style="margin:4px 0 0;">Note: {{ p.review_note }}</div>{% endif %}</td>
+          <td class="text-right">{{ p.total_amount|currency }}</td>
+          <td>{{ status_badge(p) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty-state"><p>No reviewed submissions yet.</p></div>
+  {% endif %}
+</div>
+{% endblock %}

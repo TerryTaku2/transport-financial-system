@@ -1,0 +1,58 @@
+{% extends 'base.html' %}
+{% block title %}Debtors{% endblock %}
+{% block page_title %}Spares Store — Debtors{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Debtors</h1>
+    <div class="subtitle">Outside customers who still owe for spares sold without the cash being received — record their payments to clear them</div>
+  </div>
+  <a href="{{ url_for('store_customers') }}" class="btn btn-outline"><i data-feather="users"></i> All Customers</a>
+</div>
+
+<div class="kpi-grid">
+  <div class="kpi-card kpi-amber">
+    <div class="kpi-label">Total Owed</div>
+    <div class="kpi-value">{{ total_due|currency }}</div>
+  </div>
+  <div class="kpi-card kpi-blue">
+    <div class="kpi-label">Customers Owing</div>
+    <div class="kpi-value">{{ rows|length }}</div>
+  </div>
+</div>
+
+<div class="card">
+  {% if rows %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Customer</th><th>Phone</th><th>Last Sale</th><th class="text-right">Billed</th><th class="text-right">Paid</th><th class="text-right">Balance Due</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for r in rows %}
+        <tr>
+          <td><a href="{{ url_for('store_customer_detail', cid=r.customer.id) }}"><strong>{{ r.customer.name }}</strong></a></td>
+          <td>{{ r.customer.phone or '—' }}</td>
+          <td>{% if r.last_sale %}{{ r.last_sale }} <span class="form-hint" style="display:inline;">({{ (today - r.last_sale).days }} days ago)</span>{% else %}—{% endif %}</td>
+          <td class="text-right">{{ r.billed|currency }}</td>
+          <td class="text-right text-success">{{ r.paid|currency }}</td>
+          <td class="text-right text-warning"><strong>{{ r.balance|currency }}</strong></td>
+          <td><a href="{{ url_for('store_customer_detail', cid=r.customer.id) }}" class="btn btn-outline btn-xs">Record Payment</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+      <tfoot>
+        <tr class="summary-row">
+          <td colspan="5">TOTAL OWED</td>
+          <td class="text-right">{{ total_due|currency }}</td>
+          <td></td>
+        </tr>
+      </tfoot>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty-state"><p>No one owes the store anything right now.</p></div>
+  {% endif %}
+</div>
+{% endblock %}

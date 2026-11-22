@@ -32,6 +32,17 @@
     </div>
     {% endif %}
 
+    {% if can_view_approvals|default(false) %}
+    <div class="nav-section">
+      <div class="nav-section-label">Approvals</div>
+      <a href="{{ url_for('approvals') }}" class="nav-item {% if request.endpoint and request.endpoint.startswith('approval') %}active{% endif %}">
+        <i data-feather="check-square"></i> Pending Approvals
+        {% set pending_ap_count = pending_approvals_count|default(0) %}
+        {% if pending_ap_count > 0 %}<span class="nav-badge">{{ pending_ap_count }}</span>{% endif %}
+      </a>
+    </div>
+    {% endif %}
+
     {% if current_user.has_permission('crew_portal') %}
     <div class="nav-section">
       <div class="nav-section-label">Crew Portal</div>
@@ -232,6 +243,9 @@
       </a>
       <a href="{{ url_for('store_customers') }}" class="nav-item {% if 'store_customer' in (request.endpoint or '') %}active{% endif %}">
         <i data-feather="users"></i> Customers
+      </a>
+      <a href="{{ url_for('store_debtors') }}" class="nav-item {% if request.endpoint == 'store_debtors' %}active{% endif %}">
+        <i data-feather="alert-circle"></i> Debtors
       </a>
       <a href="{{ url_for('store_movements') }}" class="nav-item {% if 'store_movement' in (request.endpoint or '') %}active{% endif %}">
         <i data-feather="repeat"></i> Stock Movement

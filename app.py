@@ -1678,6 +1678,56 @@ class StoreAdjustment(db.Model):
         return ADJUSTMENT_REASON_LABELS.get(self.reason, self.reason)
 
 
+class PendingPosting(db.Model):
+    """Maker-checker staging for postings that need a second user's
+    approval (Expenses and Spares Store purchases — see POSTING_KINDS).
+    A submission is held here as the submitted form fields and nothing is
+    written to the books — no Expense/StorePurchase rows, no stock-on-hand
+    or average-cost change — until a *different* user with the same
+    permission approves it, at which point the original form is replayed
+    through the same posting code a direct entry used to go through
+    (credited to the submitter). Rejected/cancelled submissions just stay
+    here as history.
+
+    Local-only on purpose (not in SYNC_MODELS): an approval is made on the
+    instance the entry was submitted on, and only the resulting approved
+    rows sync onward like any other entry."""
+    __tablename__ = 'pending_postings'
+    __table_args__ = (
+        db.Index('ix_pending_postings_status_kind', 'status', 'kind'),
+    )
+    id = db.Column(db.Integer, primary_key=True)
+    kind = db.Column(db.String(30), nullable=False)
+    # The submitted form fields (JSON object), replayed on approval.
+    payload = db.Column(db.Text, nullable=False)
+    # What the reviewer sees (JSON) — see the _summarize_*_form helpers.
+    summary = db.Column(db.Text, nullable=False)
+    total_amount = db.Column(db.Float, nullable=False, default=0.0)
+    # pending -> approved | rejected | cancelled (withdrawn by submitter)
+    status = db.Column(db.String(20), nullable=False, default='pending')
+    submitted_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
+    submitted_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    reviewed_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
+    reviewed_at = db.Column(db.DateTime, nullable=True)
+    review_note = db.Column(db.Text)
+    # Comma-separated ids of the rows created on approval.
+    posted_ids = db.Column(db.Text)
+
+    submitter = db.relationship('User', foreign_keys=[submitted_by])
+    reviewer = db.relationship('User', foreign_keys=[reviewed_by])
+
+    @property
+    def summary_data(self):
+        try:
+            return json.loads(self.summary or '{}')
+        except (json.JSONDecodeError, TypeError):
+            return {}
+
+    @property
+    def kind_label(self):
+        return POSTING_KINDS.get(self.kind, {}).get('label', self.kind)
+
+
 # ─────────────────────────────────────────────────────────────
 # Auth helpers
 # ─────────────────────────────────────────────────────────────
@@ -5531,6 +5581,83 @@ def store_purchases_export():
     return csv_export_response(f'store_purchases_{date.today()}.csv', header, rows)
 
 
+def _build_store_purchase_lines(form):
+    """Validates a Record Purchase form — several parts can be bought in
+    one submission (same date and supplier), see form_line_suffixes() —
+    without touching stock. Returns (purchase_date, supplier, notes,
+    [(part, quantity, unit_cost), ...]). Shared by submission and approval
+    like _build_expenses_from_form."""
+    purchase_date = parse_date(form['purchase_date'])
+    supplier = (form.get('supplier') or '').strip()
+    notes = (form.get('notes') or '').strip()
+    suffixes = form_line_suffixes(form, 'part_id', 'quantity')
+
+    lines = []
+    for sfx in suffixes:
+        part_raw = (form.get(f'part_id{sfx}') or '').strip()
+        qty_raw = (form.get(f'quantity{sfx}') or '').strip()
+        cost_raw = (form.get(f'unit_cost{sfx}') or '').strip()
+        if sfx and not part_raw and not qty_raw and not cost_raw:
+            continue  # a blank extra line left on the form
+        line = line_error_prefix(suffixes, len(lines) + 1)
+        part = SparePart.query.filter_by(
+            id=form_int(form, f'part_id{sfx}', label=f'{line}Part')).first()
+        if not part:
+            raise ValueError(f'{line}Selected part not found.')
+        quantity = form_float(form, f'quantity{sfx}', label=f'{line}Quantity', min_value=0.01)
+        unit_cost = form_float(form, f'unit_cost{sfx}', label=f'{line}Unit cost', min_value=0)
+        lines.append((part, quantity, unit_cost))
+    if not lines:
+        raise ValueError('Enter at least one part to purchase.')
+    return purchase_date, supplier, notes, lines
+
+
+def _post_store_purchases_from_form(form, created_by):
+    """Writes a Record Purchase form to the books — each line its own
+    StorePurchase, applied in order so the same part on two lines rolls
+    both into its weighted-average cost correctly (caller commits)."""
+    purchase_date, supplier, notes, lines = _build_store_purchase_lines(form)
+    created = []
+    for part, quantity, unit_cost in lines:
+        purchase = StorePurchase(
+            part_id=part.id,
+            purchase_date=purchase_date,
+            quantity=quantity,
+            unit_cost=unit_cost,
+            total_cost=quantity * unit_cost,
+            supplier=supplier,
+            notes=notes,
+            created_by=created_by,
+        )
+        new_total_qty = part.quantity_on_hand + quantity
+        part.cost_price = ((part.quantity_on_hand * part.cost_price) +
+                           (quantity * unit_cost)) / new_total_qty
+        part.quantity_on_hand = new_total_qty
+        db.session.add(purchase)
+        created.append((purchase, part))
+
+    db.session.flush()
+    for purchase, part in created:
+        log_audit('CREATE', 'store_purchases', purchase.id,
+                  f'Purchased {purchase.quantity} x {part.name} @ {purchase.unit_cost}')
+        touch_sync_fields(purchase)
+        touch_sync_fields(part)
+    return [purchase for purchase, _ in created]
+
+
+def _summarize_store_purchases_form(form, created_by):
+    purchase_date, supplier, notes, lines = _build_store_purchase_lines(form)
+    details = [('Date', purchase_date.strftime('%Y-%m-%d'))]
+    if supplier:
+        details.append(('Supplier', supplier))
+    if notes:
+        details.append(('Notes', notes))
+    out = [{'label': part.name + (f' ({part.part_number})' if part.part_number else ''),
+            'description': f'{qty_filter(quantity)} {part.unit} @ ${unit_cost:,.2f}',
+            'amount': quantity * unit_cost} for part, quantity, unit_cost in lines]
+    return {'details': details, 'lines': out}, sum(line['amount'] for line in out)
+
+
 @app.route('/store/purchases/add', methods=['GET', 'POST'])
 @login_required
 @permission_required('store')
@@ -5541,59 +5668,9 @@ def store_purchase_add():
         if already_synced(client_id):
             flash('Already recorded.', 'info')
             return redirect(url_for('store_purchases'))
-        # Several parts can be bought in one submission (same date and
-        # supplier) — see form_line_suffixes(). Each line is its own
-        # StorePurchase; lines are applied in order, so the same part on
-        # two lines rolls both into its average cost correctly.
-        purchase_date = parse_date(request.form['purchase_date'])
-        supplier = request.form.get('supplier', '').strip()
-        notes = request.form.get('notes', '').strip()
-        suffixes = form_line_suffixes(request.form, 'part_id', 'quantity')
-
-        created = []
-        for sfx in suffixes:
-            part_raw = (request.form.get(f'part_id{sfx}') or '').strip()
-            qty_raw = (request.form.get(f'quantity{sfx}') or '').strip()
-            cost_raw = (request.form.get(f'unit_cost{sfx}') or '').strip()
-            if sfx and not part_raw and not qty_raw and not cost_raw:
-                continue  # a blank extra line left on the form
-            line = line_error_prefix(suffixes, len(created) + 1)
-            part = SparePart.query.filter_by(
-                id=form_int(request.form, f'part_id{sfx}', label=f'{line}Part')).first()
-            if not part:
-                raise ValueError(f'{line}Selected part not found.')
-            quantity = form_float(request.form, f'quantity{sfx}', label=f'{line}Quantity', min_value=0.01)
-            unit_cost = form_float(request.form, f'unit_cost{sfx}', label=f'{line}Unit cost', min_value=0)
-
-            purchase = StorePurchase(
-                part_id=part.id,
-                purchase_date=purchase_date,
-                quantity=quantity,
-                unit_cost=unit_cost,
-                total_cost=quantity * unit_cost,
-                supplier=supplier,
-                notes=notes,
-                created_by=current_user.id,
-            )
-            new_total_qty = part.quantity_on_hand + quantity
-            part.cost_price = ((part.quantity_on_hand * part.cost_price) +
-                               (quantity * unit_cost)) / new_total_qty
-            part.quantity_on_hand = new_total_qty
-            db.session.add(purchase)
-            created.append((purchase, part))
-        if not created:
-            raise ValueError('Enter at least one part to purchase.')
-
-        db.session.flush()
-        for purchase, part in created:
-            log_audit('CREATE', 'store_purchases', purchase.id,
-                      f'Purchased {purchase.quantity} x {part.name} @ {purchase.unit_cost}')
-            touch_sync_fields(purchase)
-            touch_sync_fields(part)
+        submit_posting_for_approval('store_purchase', request.form)
         record_offline_sync(client_id, 'store_purchase_add')
         db.session.commit()
-        flash(f'{len(created)} purchases recorded and stock updated.' if len(created) > 1
-              else 'Purchase recorded and stock updated.', 'success')
         return redirect(url_for('store_purchases'))
 
     all_parts = SparePart.query.filter_by(status='active').order_by(SparePart.name).all()
@@ -5963,6 +6040,29 @@ def store_sale_add():
         # Resolved only once every line is valid, so a rejected submission
         # doesn't leave a newly typed customer behind.
         customer = None if vehicle_id else resolve_store_sale_customer(request.form)
+
+        # Outside sales only (a sale to a company vehicle is an internal
+        # charge, not a debt): "Cash received" records a payment against
+        # the customer's account for what was handed over (the full total
+        # unless a smaller Amount Received is entered); "Not received"
+        # records none. Whatever isn't paid stays as the customer's
+        # balance due and shows on the Debtors page — which is why a sale
+        # that isn't fully paid has to name a customer.
+        grand_total = sum(total for *_, total in lines)
+        amount_received = 0.0
+        if not vehicle_id:
+            if request.form.get('payment') == 'credit':
+                amount_received = 0.0
+            else:
+                amount_received = form_float(request.form, 'amount_received', label='Amount received',
+                                             required=False, default=grand_total, min_value=0)
+                if amount_received > grand_total + 0.005:
+                    raise ValueError(f'Amount received (${amount_received:,.2f}) is more than the sale '
+                                     f'total (${grand_total:,.2f}).')
+            unpaid = grand_total - amount_received
+            if unpaid > 0.005 and not customer:
+                raise ValueError(f'${unpaid:,.2f} of this sale is unpaid — pick the customer or type their '
+                                 f'name so it is recorded against them under Debtors.')
         created = []
         for part, quantity, unit_price, total_amount in lines:
             sale = StoreSale(
@@ -5989,10 +6089,23 @@ def store_sale_add():
                        if sale.vehicle else ''))
             touch_sync_fields(sale)
             touch_sync_fields(part)
+        if customer and amount_received > 0.005:
+            payment = StoreCustomerPayment(
+                customer_id=customer.id, payment_date=sale_date, amount=round(amount_received, 2),
+                method='Cash', notes='Received at point of sale', created_by=current_user.id,
+            )
+            db.session.add(payment)
+            db.session.flush()
+            log_audit('CREATE', 'store_customer_payments', payment.id,
+                      f'Received {payment.amount:,.2f} cash from store customer {customer.name} at point of sale')
+            touch_sync_fields(payment)
         record_offline_sync(client_id, 'store_sale_add')
         db.session.commit()
         flash(f'{len(created)} sales recorded and stock updated.' if len(created) > 1
               else 'Sale recorded and stock updated.', 'success')
+        unpaid = grand_total - amount_received
+        if customer and unpaid > 0.005:
+            flash(f"${unpaid:,.2f} not received — added to {customer.name}'s balance under Debtors.", 'warning')
         return redirect(url_for('store_sales'))
 
     all_parts = SparePart.query.filter(SparePart.status == 'active',
@@ -6102,6 +6215,26 @@ def store_customers():
     customers = StoreCustomer.query.order_by(StoreCustomer.name).all()
     balances = _store_customer_balances()
     return render_template('store/customers.html', customers=customers, balances=balances)
+
+
+@app.route('/store/debtors')
+@login_required
+@permission_required('store')
+def store_debtors():
+    """Outside store customers who still owe money — every sale made
+    without (or with only part of) the cash being received lands here
+    until payments clear it. Same billed/paid/balance figures as the
+    Customers page, limited to a positive balance and sorted by who owes
+    the most."""
+    balances = _store_customer_balances()
+    owing_ids = [cid for cid, b in balances.items() if b['balance'] > 0.005]
+    customers = StoreCustomer.query.filter(StoreCustomer.id.in_(owing_ids)).all() if owing_ids else []
+    last_sale = dict(db.session.query(StoreSale.customer_id, func.max(StoreSale.sale_date)).filter(
+        StoreSale.customer_id.in_(owing_ids)).group_by(StoreSale.customer_id).all()) if owing_ids else {}
+    rows = sorted(({'customer': c, 'last_sale': last_sale.get(c.id), **balances[c.id]} for c in customers),
+                  key=lambda r: r['balance'], reverse=True)
+    return render_template('store/debtors.html', rows=rows,
+                           total_due=sum(r['balance'] for r in rows), today=date.today())
 
 
 @app.route('/store/customers/add', methods=['GET', 'POST'])
@@ -7976,18 +8109,23 @@ def _draw_pdf_letterhead(canvas, doc):
     canvas.restoreState()
 
 
-def _pdf_response(filename, elements, pagesize=A4, margins=14 * mm):
-    """One response builder for every PDF export — BytesIO buffer,
-    SimpleDocTemplate with the shared letterhead wired in, and the
-    Content-Type/Content-Disposition headers. topMargin is padded beyond
-    the caller's margin to leave room for the logo _draw_pdf_letterhead
-    draws on every page."""
+def _pdf_bytes(elements, pagesize=A4, margins=14 * mm):
+    """Builds a PDF with the shared letterhead and returns its raw bytes —
+    for callers that bundle several PDFs (e.g. into a zip) rather than
+    return one as a response. topMargin is padded beyond the caller's
+    margin to leave room for the logo _draw_pdf_letterhead draws on every
+    page."""
     out = io.BytesIO()
     doc = SimpleDocTemplate(out, pagesize=pagesize, leftMargin=margins, rightMargin=margins,
                             topMargin=margins + 14 * mm, bottomMargin=margins)
     doc.build(elements, onFirstPage=_draw_pdf_letterhead, onLaterPages=_draw_pdf_letterhead)
-    out.seek(0)
-    resp = make_response(out.getvalue())
+    return out.getvalue()
+
+
+def _pdf_response(filename, elements, pagesize=A4, margins=14 * mm):
+    """One response builder for every PDF export — see _pdf_bytes — plus
+    the Content-Type/Content-Disposition headers."""
+    resp = make_response(_pdf_bytes(elements, pagesize=pagesize, margins=margins))
     resp.headers['Content-Type'] = 'application/pdf'
     resp.headers['Content-Disposition'] = f'attachment; filename={filename}'
     return resp
@@ -9740,6 +9878,46 @@ def export_income():
     return resp
 
 
+@app.route('/reports/export/income/all-vehicles.zip')
+@login_required
+@permission_required('reports')
+def export_income_all_vehicles_zip():
+    """Every vehicle's own Income Statement PDF (the same document Export
+    PDF gives for a single vehicle on the Income Statement page) in one
+    zip, each file named after the vehicle's registration number — e.g.
+    ABC1234.pdf. Covers every vehicle with any revenue or cost in the
+    period (the same set the page's per-vehicle table lists)."""
+    df, dt = query_date_range()
+    df_str, dt_str = df.strftime('%Y-%m-%d'), dt.strftime('%Y-%m-%d')
+    vehicles = [row['vehicle'] for row in compute_income_statement(df, dt)['vehicle_breakdown']]
+    vehicles.sort(key=lambda v: v.registration)
+
+    if not vehicles:
+        flash('No vehicle had any revenue or costs in the selected period.', 'warning')
+        return redirect(url_for('report_income', date_from=df_str, date_to=dt_str))
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        used_names = set()
+        for v in vehicles:
+            elements = _income_statement_pdf(df, dt, v.id, f'{v.registration} — {v.make} {v.model}')
+            # Registration is free text — keep it to filesystem-safe
+            # characters so it can't inject a path into the zip, and
+            # de-duplicate in case two plates sanitize to the same name.
+            safe_name = re.sub(r'[^A-Za-z0-9 _-]+', '_', v.registration.strip()).strip(' _') or f'vehicle_{v.id}'
+            filename, n = f'{safe_name}.pdf', 2
+            while filename in used_names:
+                filename = f'{safe_name}_{n}.pdf'
+                n += 1
+            used_names.add(filename)
+            zf.writestr(filename, _pdf_bytes(elements))
+    resp = make_response(buf.getvalue())
+    resp.headers['Content-Type'] = 'application/zip'
+    resp.headers['Content-Disposition'] = (
+        f'attachment; filename=income_statements_all_vehicles_{df_str}_to_{dt_str}.zip')
+    return resp
+
+
 @app.route('/reports/export/income-by-owner')
 @login_required
 @permission_required('reports')
@@ -10478,6 +10656,79 @@ def expenses_export():
     return csv_export_response(f'expenses_{date.today()}.csv', header, rows)
 
 
+def _build_expenses_from_form(form, created_by):
+    """Validates an Add Expense form (several lines may be entered in one
+    go for the same vehicle/driver/date — see form_line_suffixes()) and
+    returns the unsaved Expense objects. Raises ValueError/KeyError on bad
+    input. Shared by submission (validate, then hold for approval) and
+    approval (replay, then post) so both apply exactly the same rules."""
+    vehicle_id = form_int(form, 'vehicle_id', required=False)
+    driver_id = form_int(form, 'driver_id', required=False)
+    expense_date = parse_date(form['expense_date'])
+    suffixes = form_line_suffixes(form, 'category_id', 'amount')
+
+    created = []
+    for sfx in suffixes:
+        category_raw = (form.get(f'category_id{sfx}') or '').strip()
+        amount_raw = (form.get(f'amount{sfx}') or '').strip()
+        description = (form.get(f'description{sfx}') or '').strip()
+        if sfx and not amount_raw and not description:
+            continue  # a blank extra line left on the form
+        line = line_error_prefix(suffixes, len(created) + 1)
+        if not category_raw:
+            raise ValueError(f'{line}Choose a category.')
+        if not amount_raw:
+            raise ValueError(f'{line}Enter an amount.')
+        category_id = form_int(form, f'category_id{sfx}', label=f'{line}Category')
+        if not ExpenseCategory.query.filter_by(id=category_id).first():
+            raise ValueError(f'{line}Selected category not found.')
+        created.append(Expense(
+            category_id=category_id,
+            vehicle_id=vehicle_id,
+            driver_id=driver_id,
+            expense_date=expense_date,
+            description=description,
+            amount=form_float(form, f'amount{sfx}', label=f'{line}Amount', min_value=0),
+            created_by=created_by,
+        ))
+    if not created:
+        raise ValueError('Enter at least one expense (category + amount).')
+    if vehicle_id and not Vehicle.query.filter_by(id=vehicle_id).first():
+        raise ValueError('Selected vehicle not found.')
+    if driver_id and not Driver.query.filter_by(id=driver_id).first():
+        raise ValueError('Selected driver not found.')
+    return created
+
+
+def _post_expenses_from_form(form, created_by):
+    """Writes an Add Expense form to the books (caller commits)."""
+    created = _build_expenses_from_form(form, created_by)
+    for e in created:
+        db.session.add(e)
+    db.session.flush()
+    for e in created:
+        log_audit('CREATE', 'expenses', e.id, f'Expense of {e.amount}')
+        touch_sync_fields(e)
+    return created
+
+
+def _summarize_expenses_form(form, created_by):
+    expenses = _build_expenses_from_form(form, created_by)
+    first = expenses[0]
+    vehicle = Vehicle.query.filter_by(id=first.vehicle_id).first() if first.vehicle_id else None
+    driver = Driver.query.filter_by(id=first.driver_id).first() if first.driver_id else None
+    cats = {c.id: c for c in ExpenseCategory.query.filter(
+        ExpenseCategory.id.in_({e.category_id for e in expenses})).all()}
+    details = [('Date', first.expense_date.strftime('%Y-%m-%d'))]
+    if vehicle:
+        details.append(('Vehicle', vehicle.registration))
+    if driver:
+        details.append(('Driver', driver.name))
+    lines = [{'label': cats[e.category_id].display_name, 'description': e.description or '',
+              'amount': e.amount} for e in expenses]
+    return {'details': details, 'lines': lines}, sum(e.amount for e in expenses)
+
+
 @app.route('/finance/expenses/add', methods=['GET', 'POST'])
 @login_required
 @permission_required('finance')
@@ -10488,46 +10739,9 @@ def expense_add():
         if already_synced(client_id):
             flash('Already recorded.', 'info')
             return redirect(url_for('expenses_list'))
-        # Several expense lines can be entered in one go for the same
-        # vehicle/driver/date — see form_line_suffixes().
-        vehicle_id = form_int(request.form, 'vehicle_id', required=False)
-        driver_id = form_int(request.form, 'driver_id', required=False)
-        expense_date = parse_date(request.form['expense_date'])
-        suffixes = form_line_suffixes(request.form, 'category_id', 'amount')
-
-        created = []
-        for sfx in suffixes:
-            category_raw = (request.form.get(f'category_id{sfx}') or '').strip()
-            amount_raw = (request.form.get(f'amount{sfx}') or '').strip()
-            description = (request.form.get(f'description{sfx}') or '').strip()
-            if sfx and not amount_raw and not description:
-                continue  # a blank extra line left on the form
-            line = line_error_prefix(suffixes, len(created) + 1)
-            if not category_raw:
-                raise ValueError(f'{line}Choose a category.')
-            if not amount_raw:
-                raise ValueError(f'{line}Enter an amount.')
-            created.append(Expense(
-                category_id=form_int(request.form, f'category_id{sfx}', label=f'{line}Category'),
-                vehicle_id=vehicle_id,
-                driver_id=driver_id,
-                expense_date=expense_date,
-                description=description,
-                amount=form_float(request.form, f'amount{sfx}', label=f'{line}Amount', min_value=0),
-                created_by=current_user.id,
-            ))
-        if not created:
-            raise ValueError('Enter at least one expense (category + amount).')
-
-        for e in created:
-            db.session.add(e)
-        db.session.flush()
-        for e in created:
-            log_audit('CREATE', 'expenses', e.id, f'Expense of {e.amount}')
-            touch_sync_fields(e)
+        submit_posting_for_approval('expense', request.form)
         record_offline_sync(client_id, 'expense_add')
         db.session.commit()
-        flash(f'{len(created)} expenses recorded.' if len(created) > 1 else 'Expense recorded.', 'success')
         return redirect(url_for('expenses_list'))
     headings = ExpenseCategory.query.filter_by(parent_id=None).order_by(ExpenseCategory.name).all()
     all_vehicles = Vehicle.query.order_by(Vehicle.registration).all()
@@ -13977,6 +14191,213 @@ def inject_pending_franchise_vehicles_count():
     if current_user.is_authenticated and current_user.role == 'admin':
         return {'pending_franchise_vehicles_count': FranchiseVehicle.query.filter_by(pending_review=True).count()}
     return {}
+
+
+# ─────────────────────────────────────────────────────────────
+# Approvals — maker-checker for Expenses and Spares Store purchases
+# ─────────────────────────────────────────────────────────────
+# kind -> what it is, who may approve it, and how it's summarized for
+# review (at submission) and written to the books (on approval). Both
+# functions take (form, created_by) and replay the same validation, so an
+# approved posting is exactly what a direct entry would have produced.
+POSTING_KINDS = {
+    'expense': {
+        'label': 'Expense',
+        'permission': 'finance',
+        'list_endpoint': 'expenses_list',
+        'summarize': lambda form, uid: _summarize_expenses_form(form, uid),
+        'post': lambda form, uid: _post_expenses_from_form(form, uid),
+        'table': 'expenses',
+    },
+    'store_purchase': {
+        'label': 'Store Purchase',
+        'permission': 'store',
+        'list_endpoint': 'store_purchases',
+        'summarize': lambda form, uid: _summarize_store_purchases_form(form, uid),
+        'post': lambda form, uid: _post_store_purchases_from_form(form, uid),
+        'table': 'store_purchases',
+    },
+}
+
+# Form fields that are request plumbing, not posting data.
+_POSTING_PAYLOAD_SKIP = {'csrf_token', '_client_id'}
+
+
+def _approval_kinds_for(user):
+    return [k for k, cfg in POSTING_KINDS.items() if user.has_permission(cfg['permission'])]
+
+
+def _other_approver_exists(kind, submitter_id):
+    perm = POSTING_KINDS[kind]['permission']
+    return any(u.id != submitter_id and u.has_permission(perm)
+               for u in User.query.filter_by(is_active=True).all())
+
+
+def submit_posting_for_approval(kind, form):
+    """Validates the form now — so a mistake is reported to the person
+    entering it, not discovered later by the approver — then holds it as
+    a PendingPosting instead of writing it to the books. Caller commits."""
+    summary, total = POSTING_KINDS[kind]['summarize'](form, current_user.id)
+    payload = {k: v for k, v in form.items() if k not in _POSTING_PAYLOAD_SKIP}
+    posting = PendingPosting(
+        kind=kind, payload=json.dumps(payload), summary=json.dumps(summary),
+        total_amount=total, submitted_by=current_user.id,
+    )
+    db.session.add(posting)
+    db.session.flush()
+    log_audit('SUBMIT', 'pending_postings', posting.id,
+              f'{POSTING_KINDS[kind]["label"]} of {total:,.2f} submitted for approval')
+    flash(f'{POSTING_KINDS[kind]["label"]} of ${total:,.2f} submitted — it will be saved once another '
+          f'user approves it under Approvals.', 'info')
+    if not _other_approver_exists(kind, current_user.id):
+        flash(f'No other active user has the "{POSTING_KINDS[kind]["permission"]}" permission yet, so '
+              f'nobody can approve this. Ask an admin to give a second user access.', 'warning')
+    return posting
+
+
+@app.context_processor
+def inject_pending_approvals_count():
+    """Powers the "Approvals" sidebar badge — submissions this user could
+    approve (right permission, and not their own)."""
+    if not current_user.is_authenticated:
+        return {}
+    kinds = _approval_kinds_for(current_user)
+    if not kinds:
+        return {}
+    count = PendingPosting.query.filter(
+        PendingPosting.status == 'pending', PendingPosting.kind.in_(kinds),
+        PendingPosting.submitted_by != current_user.id).count()
+    return {'pending_approvals_count': count, 'can_view_approvals': True}
+
+
+def pending_posting_count(kind):
+    """Pending submissions of one kind — for the banner on its list page."""
+    return PendingPosting.query.filter_by(status='pending', kind=kind).count()
+
+
+app.jinja_env.globals['pending_posting_count'] = pending_posting_count
+
+
+def _approvals_access_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not _approval_kinds_for(current_user):
+            flash('You do not have permission to access that section.', 'danger')
+            return redirect(first_permitted_url(current_user))
+        return f(*args, **kwargs)
+    return decorated
+
+
+@app.route('/approvals')
+@login_required
+@_approvals_access_required
+def approvals():
+    kinds = _approval_kinds_for(current_user)
+    to_review = PendingPosting.query.filter(
+        PendingPosting.status == 'pending', PendingPosting.kind.in_(kinds),
+        PendingPosting.submitted_by != current_user.id,
+    ).order_by(PendingPosting.submitted_at).all()
+    mine = PendingPosting.query.filter_by(submitted_by=current_user.id).order_by(
+        PendingPosting.submitted_at.desc()).limit(50).all()
+    history = PendingPosting.query.filter(
+        PendingPosting.status != 'pending', PendingPosting.kind.in_(kinds),
+    ).order_by(PendingPosting.reviewed_at.desc()).limit(50).all()
+    return render_template('approvals/index.html', to_review=to_review, mine=mine, history=history)
+
+
+def _load_reviewable_posting(pid):
+    """The pending posting `pid`, if the current user may review it —
+    else flashes why and returns None."""
+    posting = PendingPosting.query.filter_by(id=pid).first_or_404()
+    cfg = POSTING_KINDS.get(posting.kind)
+    if not cfg or not current_user.has_permission(cfg['permission']):
+        flash('You do not have permission to review that submission.', 'danger')
+        return None
+    if posting.submitted_by == current_user.id:
+        flash('You cannot approve or reject your own submission — another user has to.', 'danger')
+        return None
+    if posting.status != 'pending':
+        flash(f'That submission has already been {posting.status}.', 'info')
+        return None
+    return posting
+
+
+def _claim_posting(posting, status, note=None):
+    """Moves a posting out of 'pending' only if it's still pending — so
+    two reviewers acting at once can't both approve it (the second one's
+    update matches no row). Returns whether this request won."""
+    claimed = PendingPosting.query.filter_by(id=posting.id, status='pending').update({
+        'status': status, 'reviewed_by': current_user.id,
+        'reviewed_at': datetime.now(timezone.utc), 'review_note': note,
+    }, synchronize_session=False)
+    return claimed == 1
+
+
+@app.route('/approvals/<int:pid>/approve', methods=['POST'])
+@login_required
+@_approvals_access_required
+def approval_approve(pid):
+    posting = _load_reviewable_posting(pid)
+    if not posting:
+        return redirect(url_for('approvals'))
+    cfg = POSTING_KINDS[posting.kind]
+    submitter_name = posting.submitter.username if posting.submitter else 'the submitter'
+    try:
+        if not _claim_posting(posting, 'approved', request.form.get('note', '').strip() or None):
+            db.session.rollback()
+            flash('That submission was just reviewed by someone else.', 'info')
+            return redirect(url_for('approvals'))
+        # Credited to the person who entered it; the approval itself is
+        # recorded on the PendingPosting and in the audit log.
+        records = cfg['post'](json.loads(posting.payload), posting.submitted_by)
+        PendingPosting.query.filter_by(id=posting.id).update(
+            {'posted_ids': ','.join(str(r.id) for r in records)}, synchronize_session=False)
+        log_audit('APPROVE', 'pending_postings', posting.id,
+                  f'Approved {cfg["label"].lower()} of {posting.total_amount:,.2f} submitted by {submitter_name}')
+        db.session.commit()
+    except (ValueError, KeyError) as e:
+        db.session.rollback()
+        flash(f'Could not post this {cfg["label"].lower()}: {e} — reject it and ask {submitter_name} '
+              f'to enter it again.', 'danger')
+        return redirect(url_for('approvals'))
+    flash(f'{cfg["label"]} of ${posting.total_amount:,.2f} approved and saved.', 'success')
+    return redirect(url_for('approvals'))
+
+
+@app.route('/approvals/<int:pid>/reject', methods=['POST'])
+@login_required
+@_approvals_access_required
+def approval_reject(pid):
+    posting = _load_reviewable_posting(pid)
+    if not posting:
+        return redirect(url_for('approvals'))
+    note = request.form.get('note', '').strip() or None
+    if not _claim_posting(posting, 'rejected', note):
+        db.session.rollback()
+        flash('That submission was just reviewed by someone else.', 'info')
+        return redirect(url_for('approvals'))
+    log_audit('REJECT', 'pending_postings', posting.id,
+              f'Rejected {posting.kind_label.lower()} of {posting.total_amount:,.2f}' + (f': {note}' if note else ''))
+    db.session.commit()
+    flash(f'{posting.kind_label} rejected — nothing was saved.', 'warning')
+    return redirect(url_for('approvals'))
+
+
+@app.route('/approvals/<int:pid>/cancel', methods=['POST'])
+@login_required
+@_approvals_access_required
+def approval_cancel(pid):
+    """Lets the submitter withdraw their own still-pending submission."""
+    posting = PendingPosting.query.filter_by(id=pid, submitted_by=current_user.id).first_or_404()
+    if posting.status != 'pending' or not _claim_posting(posting, 'cancelled'):
+        db.session.rollback()
+        flash('That submission has already been reviewed.', 'info')
+        return redirect(url_for('approvals'))
+    log_audit('CANCEL', 'pending_postings', posting.id,
+              f'Withdrew {posting.kind_label.lower()} of {posting.total_amount:,.2f}')
+    db.session.commit()
+    flash('Submission withdrawn.', 'info')
+    return redirect(url_for('approvals'))
 
 
 # ─────────────────────────────────────────────────────────────

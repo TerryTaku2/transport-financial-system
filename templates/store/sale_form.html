@@ -73,6 +73,22 @@
                  value="{% if sale and not sale.customer_id %}{{ sale.customer_name or '' }}{% endif %}">
           <div class="form-hint">Pick an existing account to add this to their statement of account, or type a new name to create one.</div>
         </div>
+        {% if not sale %}
+        <div class="form-group" id="sale_payment_group">
+          <label>Payment<span class="req">*</span></label>
+          <label style="display:flex;gap:6px;align-items:center;font-weight:normal;">
+            <input type="radio" name="payment" value="cash" checked style="width:auto;"> Cash received
+          </label>
+          <label style="display:flex;gap:6px;align-items:center;font-weight:normal;">
+            <input type="radio" name="payment" value="credit" style="width:auto;"> Not received — add to Debtors
+          </label>
+          <div id="sale_amount_received_wrap" style="margin-top:6px;">
+            <input type="number" name="amount_received" id="sale_amount_received" step="any" min="0"
+                   placeholder="Amount received — leave blank if paid in full">
+          </div>
+          <div class="form-hint">Anything not received stays on the customer's account and shows under <a href="{{ url_for('store_debtors') }}">Debtors</a> — so name the customer above.</div>
+        </div>
+        {% endif %}
         {% if sale %}
         <div class="form-group">
           <label>Total</label>
@@ -197,6 +213,22 @@
     if (e.target.matches('[data-sale-total-price]')) onTotalPriceChange(e.target.closest('[data-line]'));
     update();
   });
+  // Payment: "Not received" hides Amount Received (nothing was paid);
+  // a sale to a company vehicle hides the whole Payment block, since an
+  // internal charge is never a debt.
+  var paymentGroup = document.getElementById('sale_payment_group');
+  var receivedWrap = document.getElementById('sale_amount_received_wrap');
+  var vehicleSelect = document.getElementById('sale_vehicle');
+  function updatePayment() {
+    if (!paymentGroup) return;
+    var credit = paymentGroup.querySelector('input[name="payment"]:checked');
+    receivedWrap.style.display = credit && credit.value === 'credit' ? 'none' : '';
+    paymentGroup.style.display = vehicleSelect && vehicleSelect.value ? 'none' : '';
+  }
+  if (paymentGroup) paymentGroup.addEventListener('change', updatePayment);
+  if (vehicleSelect) vehicleSelect.addEventListener('change', updatePayment);
+  updatePayment();
+
   wrap.addEventListener('line-added', function (e) { onTotalPriceChange(e.detail.line); update(); });
   wrap.addEventListener('lines-changed', update);
   update();
