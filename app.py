@@ -13807,8 +13807,32 @@ _HIDDEN_AUDIT_TABLES = ('system_license',)
 
 
 def _client_audit_query():
-    return AuditLog.query.filter(db.or_(AuditLog.table_name.is_(None),
-                                        AuditLog.table_name.notin_(_HIDDEN_AUDIT_TABLES)))
+    """The Audit Log the client sees — everything except developer-side
+    activity: entries on the hidden tables above, and anything done by a
+    super-admin account (the developer's own login/logout and actions,
+    which the client should never see). Super-admin rows are matched by
+    user_id so they stay hidden even if the entry's table/description
+    changes."""
+    super_ids = db.session.query(User.id).filter(User.is_super_admin.is_(True)).scalar_subquery()
+    return AuditLog.query.filter(
+        db.or_(AuditLog.table_name.is_(None), AuditLog.table_name.notin_(_HIDDEN_AUDIT_TABLES)),
+        db.or_(AuditLog.user_id.is_(None), AuditLog.user_id.notin_(super_ids)),
+    )
+
+
+def purge_super_admin_audit_entries():
+    """One-time (and idempotent) cleanup that physically removes existing
+    audit rows belonging to super-admin accounts — the developer's old
+    login/logout and suspension entries written before this activity
+    stopped being shown. New developer-side activity is simply hidden by
+    _client_audit_query rather than written/deleted, but these already
+    exist, so they're cleared outright."""
+    super_ids = [row[0] for row in db.session.query(User.id).filter(User.is_super_admin.is_(True)).all()]
+    if not super_ids:
+        return
+    deleted = AuditLog.query.filter(AuditLog.user_id.in_(super_ids)).delete(synchronize_session=False)
+    if deleted:
+        db.session.commit()
 
 
 @app.route('/audit')
@@ -16460,6 +16484,7 @@ with app.app_context():
     create_default_admin()
     create_default_expense_categories()
     backfill_store_customers()
+    purge_super_admin_audit_entries()
 
 # Only a spoke (SYNC_ENABLED=true in its .env, pointed at SYNC_HUB_URL)
 # starts this loop — Central (Render) never does; it only serves
