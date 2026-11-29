@@ -3373,8 +3373,8 @@ def system_license_suspend():
     row.suspended_at = datetime.now(timezone.utc)
     row.suspended_by = current_user.id
     row.updated_at = datetime.now(timezone.utc)
-    log_audit('UPDATE', 'system_license', row.id,
-              f'{current_user.username} suspended the system: {message}')
+    # Deliberately not written to the audit log: subscription suspension is
+    # developer-side, off the client's books (see _client_audit_query).
     db.session.commit()
     flash('System suspended — every user except super admins will now see the notice instead of the app.', 'warning')
     return redirect(url_for('system_license'))
@@ -3387,7 +3387,6 @@ def system_license_unsuspend():
     row = get_system_license()
     row.suspended = False
     row.updated_at = datetime.now(timezone.utc)
-    log_audit('UPDATE', 'system_license', row.id, f'{current_user.username} lifted the suspension')
     db.session.commit()
     flash('System unsuspended — normal access restored for everyone.', 'success')
     return redirect(url_for('system_license'))
@@ -13801,12 +13800,23 @@ def duplicate_transactions_dismiss(table):
 # ─────────────────────────────────────────────────────────────
 # Audit Log
 # ─────────────────────────────────────────────────────────────
+# Tables whose audit entries are developer-side and never shown to the
+# client — older suspension entries logged before suspensions stopped
+# being audited are hidden here rather than deleted.
+_HIDDEN_AUDIT_TABLES = ('system_license',)
+
+
+def _client_audit_query():
+    return AuditLog.query.filter(db.or_(AuditLog.table_name.is_(None),
+                                        AuditLog.table_name.notin_(_HIDDEN_AUDIT_TABLES)))
+
+
 @app.route('/audit')
 @login_required
 @admin_required
 def audit_log():
     page = request.args.get('page', 1, type=int)
-    logs = AuditLog.query.order_by(AuditLog.timestamp.desc()).paginate(page=page, per_page=30)
+    logs = _client_audit_query().order_by(AuditLog.timestamp.desc()).paginate(page=page, per_page=30)
     return render_template('audit/index.html', logs=logs)
 
 
@@ -13814,7 +13824,7 @@ def audit_log():
 @login_required
 @admin_required
 def audit_log_export():
-    logs = AuditLog.query.order_by(AuditLog.timestamp.desc()).all()
+    logs = _client_audit_query().order_by(AuditLog.timestamp.desc()).all()
     rows = [[l.timestamp.strftime('%Y-%m-%d %H:%M:%S'), l.user.username if l.user else 'System',
              l.action, l.table_name or '', l.record_id or '', l.description or '', l.ip_address or '']
             for l in logs]
