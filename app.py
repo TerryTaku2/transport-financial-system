@@ -7003,10 +7003,44 @@ def statement_revenue_line_items(df, dt, vehicle_id=None):
     return items
 
 
-def compute_income_statement(df, dt, vehicle_id=None):
+def vehicle_activity_totals(df, dt):
+    """(revenue, maintenance, expenses, spares) — four {vehicle_id: total}
+    dicts for [df, dt], one grouped query each rather than four queries
+    per vehicle."""
+    rev = dict(db.session.query(DailyLog.vehicle_id, func.sum(DailyLog.gross_revenue))
+               .filter(DailyLog.log_date.between(df, dt)).group_by(DailyLog.vehicle_id).all())
+    maint = dict(db.session.query(MaintenanceLog.vehicle_id, func.sum(MaintenanceLog.total_cost))
+                 .filter(MaintenanceLog.log_date.between(df, dt)).group_by(MaintenanceLog.vehicle_id).all())
+    exp = dict(db.session.query(Expense.vehicle_id, func.sum(Expense.amount))
+               .filter(Expense.expense_date.between(df, dt), Expense.vehicle_id.isnot(None))
+               .group_by(Expense.vehicle_id).all())
+    spares = dict(db.session.query(StoreSale.vehicle_id, func.sum(StoreSale.total_amount))
+                  .filter(StoreSale.sale_date.between(df, dt), StoreSale.vehicle_id.isnot(None))
+                  .group_by(StoreSale.vehicle_id).all())
+    return rev, maint, exp, spares
+
+
+def vehicles_with_activity(df, dt):
+    """Vehicles with any revenue or cost in [df, dt], by registration —
+    the same set compute_income_statement's vehicle_breakdown lists, but
+    without computing every vehicle's payroll just to find out which."""
+    active_ids = set()
+    for totals in vehicle_activity_totals(df, dt):
+        active_ids.update(vid for vid, amt in totals.items() if vid is not None and amt)
+    if not active_ids:
+        return []
+    return Vehicle.query.filter(Vehicle.id.in_(active_ids)).order_by(Vehicle.registration).all()
+
+
+def compute_income_statement(df, dt, vehicle_id=None, include_vehicle_breakdown=True):
     """Fleet-wide (vehicle_id=None) or per-vehicle income statement for
     [df, dt] — shared by the Income Statement report page and the Full
-    Report Pack PDF so the two can't drift apart on the numbers."""
+    Report Pack PDF so the two can't drift apart on the numbers.
+
+    include_vehicle_breakdown=False skips the every-vehicle table (empty
+    list instead) — it runs the crew payroll once per vehicle, so callers
+    that don't show it, like each per-vehicle PDF in the all-vehicles
+    ZIP, shouldn't pay for it (that made the ZIP fleet-size squared)."""
     if vehicle_id:
         # Per-vehicle statement: only costs directly attributable to this vehicle.
         gross_revenue, maintenance_cost, vehicle_expenses, spares_cost = vehicle_income_totals(df, dt, vehicle_id)
@@ -7036,19 +7070,10 @@ def compute_income_statement(df, dt, vehicle_id=None):
     # this used to be 4×(fleet size) round-trips on every call (including
     # the dashboard, which doesn't even use vehicle_breakdown and was
     # paying that cost for nothing on its every single load).
-    rev_by_vehicle = dict(db.session.query(DailyLog.vehicle_id, func.sum(DailyLog.gross_revenue))
-                          .filter(DailyLog.log_date.between(df, dt)).group_by(DailyLog.vehicle_id).all())
-    maint_by_vehicle = dict(db.session.query(MaintenanceLog.vehicle_id, func.sum(MaintenanceLog.total_cost))
-                            .filter(MaintenanceLog.log_date.between(df, dt)).group_by(MaintenanceLog.vehicle_id).all())
-    exp_by_vehicle = dict(db.session.query(Expense.vehicle_id, func.sum(Expense.amount))
-                          .filter(Expense.expense_date.between(df, dt), Expense.vehicle_id.isnot(None))
-                          .group_by(Expense.vehicle_id).all())
-    spares_by_vehicle = dict(db.session.query(StoreSale.vehicle_id, func.sum(StoreSale.total_amount))
-                             .filter(StoreSale.sale_date.between(df, dt), StoreSale.vehicle_id.isnot(None))
-                             .group_by(StoreSale.vehicle_id).all())
-
     vehicle_breakdown = []
-    for v in Vehicle.query.order_by(Vehicle.registration).all():
+    rev_by_vehicle, maint_by_vehicle, exp_by_vehicle, spares_by_vehicle = (
+        vehicle_activity_totals(df, dt) if include_vehicle_breakdown else ({}, {}, {}, {}))
+    for v in (Vehicle.query.order_by(Vehicle.registration).all() if include_vehicle_breakdown else []):
         v_rev = rev_by_vehicle.get(v.id) or 0
         v_maint = maint_by_vehicle.get(v.id) or 0
         v_exp = exp_by_vehicle.get(v.id) or 0
@@ -8365,7 +8390,7 @@ def _income_statement_pdf(df, dt, vehicle_id=None, vehicle_label=None):
     report_income()/income.html actually show on screen — not the detailed
     day-by-day ledger that export_income used to dump instead (see
     export_daily_logs for that raw-transaction view)."""
-    s = compute_income_statement(df, dt, vehicle_id)
+    s = compute_income_statement(df, dt, vehicle_id, include_vehicle_breakdown=not vehicle_id)
     rows = [['Gross Revenue', f"${s['gross_revenue']:,.2f}"]]
     for name, amt in s['statement_expenses']:
         rows.append([f'  {name}', f"${amt:,.2f}"])
@@ -9991,7 +10016,7 @@ def export_income():
         elements = _income_statement_pdf(df, dt, vehicle_id or None, vehicle_label)
         return _pdf_response(f'{base_name}.pdf', elements)
 
-    s = compute_income_statement(df, dt, vehicle_id)
+    s = compute_income_statement(df, dt, vehicle_id, include_vehicle_breakdown=not vehicle_id)
     out = io.StringIO()
     w = csv.writer(out)
     w.writerow(['INCOME STATEMENT'])
@@ -10035,8 +10060,7 @@ def export_income_all_vehicles_zip():
     period (the same set the page's per-vehicle table lists)."""
     df, dt = query_date_range()
     df_str, dt_str = df.strftime('%Y-%m-%d'), dt.strftime('%Y-%m-%d')
-    vehicles = [row['vehicle'] for row in compute_income_statement(df, dt)['vehicle_breakdown']]
-    vehicles.sort(key=lambda v: v.registration)
+    vehicles = vehicles_with_activity(df, dt)
 
     if not vehicles:
         flash('No vehicle had any revenue or costs in the selected period.', 'warning')
