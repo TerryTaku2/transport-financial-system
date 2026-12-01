@@ -1,14 +1,15 @@
 {% extends 'base.html' %}
-{% block title %}{{ 'Edit' if purchase else 'Record' }} Purchase{% endblock %}
-{% block page_title %}{{ 'Edit' if purchase else 'Record' }} Purchase{% endblock %}
+{% set heading = 'Edit Pending Purchase' if pending else ('Edit Purchase' if purchase else 'Record Purchase') %}
+{% block title %}{{ heading }}{% endblock %}
+{% block page_title %}{{ heading }}{% endblock %}
 
 {% block content %}
 <div class="page-header">
   <div>
-    <h1>{{ 'Edit' if purchase else 'Record' }} Spares Purchase</h1>
-    <div class="subtitle">Adds to stock and rolls into the part's average cost</div>
+    <h1>{{ 'Edit Pending' if pending else ('Edit' if purchase else 'Record') }} Spares Purchase</h1>
+    <div class="subtitle">{% if pending %}Submitted by {{ pending.submitter.username if pending.submitter else '—' }} — correct it before it's approved. Stock is not touched until then.{% else %}Adds to stock and rolls into the part's average cost{% endif %}</div>
   </div>
-  <a href="{{ url_for('store_purchases') }}" class="btn btn-outline"><i data-feather="arrow-left"></i> Back</a>
+  <a href="{{ url_for('approvals') if pending else url_for('store_purchases') }}" class="btn btn-outline"><i data-feather="arrow-left"></i> Back</a>
 </div>
 
 {% if not parts %}
@@ -16,7 +17,7 @@
 {% else %}
 <div class="card">
   <div class="card-body">
-    <form method="POST" {% if not purchase %}data-offline-form{% endif %}>
+    <form method="POST" {% if not purchase and not pending %}data-offline-form{% endif %}>
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       {% if purchase %}
       <div class="form-grid mb-16">
@@ -55,6 +56,7 @@
         </div>
       </div>
       {% else %}
+      {% set fd = form_data or {} %}
       <div class="form-grid mb-16">
         <div class="form-group">
           <label>Date<span class="req">*</span></label>
@@ -62,35 +64,36 @@
         </div>
         <div class="form-group">
           <label>Supplier</label>
-          <input type="text" name="supplier">
+          <input type="text" name="supplier" value="{{ fd.get('supplier', '') }}">
           <div class="form-hint">Applies to every part below.</div>
         </div>
       </div>
 
       <div id="purchase-lines" data-line-items data-line-title="Part">
         <div data-lines>
+          {% for line in (pending_lines or [{}]) %}
           <div data-line style="border:1px solid var(--border, #e2e8f0);border-radius:8px;padding:12px;margin-bottom:12px;">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-              <strong data-line-title>Part 1</strong>
+              <strong data-line-title>Part {{ loop.index }}</strong>
               <button type="button" class="btn btn-outline btn-xs" data-remove-line style="display:none;"><i data-feather="x"></i> Remove</button>
             </div>
             <div class="form-grid">
               <div class="form-group">
                 <label>Part<span class="req">*</span></label>
-                <select name="part_id_0" data-field="part_id" required data-refdata="parts">
+                <select name="part_id_{{ loop.index0 }}" data-field="part_id" required data-refdata="parts">
                   <option value="">Select part</option>
                   {% for p in parts %}
-                  <option value="{{ p.id }}">{{ p.name }}{% if p.part_number %} ({{ p.part_number }}){% endif %} — {{ p.quantity_on_hand|qty }} {{ p.unit }} on hand</option>
+                  <option value="{{ p.id }}" {% if line.get('part_id')|string == p.id|string %}selected{% endif %}>{{ p.name }}{% if p.part_number %} ({{ p.part_number }}){% endif %} — {{ p.quantity_on_hand|qty }} {{ p.unit }} on hand</option>
                   {% endfor %}
                 </select>
               </div>
               <div class="form-group">
                 <label>Quantity<span class="req">*</span></label>
-                <input type="number" name="quantity_0" data-field="quantity" data-pur-qty min="0.01" step="any" required>
+                <input type="number" name="quantity_{{ loop.index0 }}" data-field="quantity" data-pur-qty min="0.01" step="any" required value="{{ line.get('quantity', '') }}">
               </div>
               <div class="form-group">
                 <label>Unit Cost (USD)<span class="req">*</span></label>
-                <input type="number" name="unit_cost_0" data-field="unit_cost" data-pur-cost step="any" min="0" required>
+                <input type="number" name="unit_cost_{{ loop.index0 }}" data-field="unit_cost" data-pur-cost step="any" min="0" required value="{{ line.get('unit_cost', '') }}">
               </div>
               <div class="form-group">
                 <label>Line Total</label>
@@ -98,6 +101,7 @@
               </div>
             </div>
           </div>
+          {% endfor %}
         </div>
         <div class="mb-16" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
           <button type="button" class="btn btn-outline" data-add-line><i data-feather="plus"></i> Add another part</button>
@@ -107,12 +111,12 @@
 
       <div class="form-group mb-16">
         <label>Notes</label>
-        <textarea name="notes"></textarea>
+        <textarea name="notes">{{ fd.get('notes', '') }}</textarea>
       </div>
       {% endif %}
       <div class="btn-group">
-        <button type="submit" class="btn btn-primary"><i data-feather="save"></i> {{ 'Save Purchase' if purchase else 'Submit for Approval' }}</button>
-        <a href="{{ url_for('store_purchases') }}" class="btn btn-outline">Cancel</a>
+        <button type="submit" class="btn btn-primary"><i data-feather="save"></i> {{ 'Save Changes' if pending else ('Save Purchase' if purchase else 'Submit for Approval') }}</button>
+        <a href="{{ url_for('approvals') if pending else url_for('store_purchases') }}" class="btn btn-outline">Cancel</a>
       </div>
     </form>
   </div>

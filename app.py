@@ -28,6 +28,7 @@ from collections import defaultdict
 from datetime import datetime, date, timedelta, timezone
 from functools import wraps
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import click
 import openpyxl
@@ -1925,6 +1926,23 @@ def parse_date(s):
         raise ValueError(f'"{s}" is not a valid date (expected YYYY-MM-DD).')
 
 
+def attachment_disposition(filename):
+    """Content-Disposition for a download. The name is quoted so spaces
+    survive (e.g. "AGL 101 Income Statement.pdf" — unquoted, browsers cut
+    it at the first space), with an RFC 5987 filename* for non-ASCII."""
+    ascii_name = filename.encode('ascii', 'replace').decode('ascii').replace('"', "'").replace('\\', '_')
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
+
+
+def vehicle_document_name(registration, title, fallback='Vehicle'):
+    """A per-vehicle document's file name (no extension): the plate as
+    entered, then the document title — e.g. "AGL 101 Income Statement".
+    Registration is free text, so characters that aren't allowed in file
+    names (or could form a path, e.g. inside a zip) become "_"."""
+    reg = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '_', (registration or '').strip()).strip(' ._') or fallback
+    return f'{reg} {title}'
+
+
 def csv_export_response(filename, header, rows):
     """Build a CSV download response — shared by every /export route so each
     one only supplies its header row and data rows, not its own copy of the
@@ -1936,7 +1954,7 @@ def csv_export_response(filename, header, rows):
     out.seek(0)
     resp = make_response(out.getvalue())
     resp.headers['Content-Type'] = 'text/csv'
-    resp.headers['Content-Disposition'] = f'attachment; filename={filename}'
+    resp.headers['Content-Disposition'] = attachment_disposition(filename)
     return resp
 
 
@@ -3034,12 +3052,54 @@ def query_single_date(param='as_of', default=None):
         return default
 
 
-def compute_commission_accrued(as_of):
-    """Total driver/conductor commission earned (accrued) on all revenue
-    up to as_of, using the same per-driver rate logic as the payroll report,
-    but over the driver's entire history rather than one filter period."""
+def crew_capacity_rates(d):
+    """(driving_rate, conducting_rate) for one crew member. Commission
+    follows the capacity each day was actually worked in — DailyLog.
+    driver_id means they drove, DailyLog.conductor_id means they
+    conducted — not their *current* Driver.role, which is a single field
+    with no history: a conductor promoted to driver mid-month still has
+    their pre-promotion days logged as conductor and must be paid the
+    conductor rate for those, and the driver rate only for days they
+    actually drove. A per-person commission_rate override applies to the
+    capacity matching their current role; the other capacity falls back
+    to the company default rate."""
     dr_rate = app.config['COMMISSION_DRIVER_RATE']
     co_rate = app.config['COMMISSION_CONDUCTOR_RATE']
+    override = d.commission_rate
+    drv = override if override is not None and d.role == 'driver' else dr_rate
+    con = override if override is not None and d.role == 'conductor' else co_rate
+    return drv, con
+
+
+def dual_role_crew_ids(df, dt):
+    """Crew who worked as a conductor in [df, dt] but are also drivers —
+    they logged driving days in the same period, or are currently
+    role='driver' (i.e. promoted from conductor during/after the period).
+    Their conducting days are paid straight to them at the conductor rate
+    (see compute_payroll_earnings) and kept out of majority_conductor_
+    claims, so they're never treated as "the" conductor of a driver whose
+    whole period would then be credited to them — that was paying a
+    promoted conductor for the driver's days *after* promotion (when
+    someone else was conducting), at the driver rate, on top of their own
+    driving pay. Always computed company-wide (never vehicle-scoped) so a
+    person is classified the same way in per-vehicle and fleet views and
+    the per-vehicle wage figures still add up to the fleet total."""
+    conducted = {r[0] for r in db.session.query(DailyLog.conductor_id).filter(
+        DailyLog.conductor_id.isnot(None), DailyLog.log_date.between(df, dt)).distinct()}
+    if not conducted:
+        return set()
+    drove = {r[0] for r in db.session.query(DailyLog.driver_id).filter(
+        DailyLog.driver_id.isnot(None), DailyLog.log_date.between(df, dt)).distinct()}
+    drivers_now = {r[0] for r in db.session.query(Driver.id).filter(
+        Driver.role == 'driver', Driver.id.in_(conducted)).all()}
+    return conducted & (drove | drivers_now)
+
+
+def compute_commission_accrued(as_of):
+    """Total driver/conductor commission earned (accrued) on all revenue
+    up to as_of, using the same per-capacity rate logic as the payroll
+    report (see crew_capacity_rates), but over the driver's entire history
+    rather than one filter period."""
     total = 0.0
     for d in Driver.query.all():
         driven = db.session.query(func.sum(DailyLog.gross_revenue)).filter(
@@ -3050,9 +3110,9 @@ def compute_commission_accrued(as_of):
             DailyLog.driver_id == d.id, DailyLog.log_date <= as_of).scalar() or 0
         garnish_conducted = db.session.query(func.sum(DailyLog.garnish)).filter(
             DailyLog.conductor_id == d.id, DailyLog.log_date <= as_of).scalar() or 0
-        rate = d.commission_rate if d.commission_rate is not None else (
-            dr_rate if d.role == 'driver' else co_rate)
-        total += max(driven + conducted - garnish_driven - garnish_conducted, 0) * rate
+        drv_rate, con_rate = crew_capacity_rates(d)
+        total += (max(driven - garnish_driven, 0) * drv_rate
+                  + max(conducted - garnish_conducted, 0) * con_rate)
     return total
 
 
@@ -6760,16 +6820,19 @@ def crew_leaderboard():
         days_worked = (driven[2] or 0) + (conducted[2] or 0)
         if days_worked == 0:
             continue
-        rate = d.commission_rate if d.commission_rate is not None else (
-            dr_rate if d.role == 'driver' else co_rate)
+        # Each day at the rate for the capacity it was worked in (see
+        # crew_capacity_rates) — a mid-period promotion splits the pay.
+        drv_rate, con_rate = crew_capacity_rates(d)
+        commission = (driven[0] or 0) * drv_rate + (conducted[0] or 0) * con_rate
         rows.append({
             'driver': d,
             'total_revenue': total_rev,
             'total_trips': total_trips,
             'days_worked': days_worked,
             'avg_per_day': total_rev / days_worked if days_worked else 0,
-            'commission': total_rev * rate,
-            'rate_pct': rate * 100,
+            'commission': commission,
+            'rate_pct': commission / total_rev * 100 if total_rev else (
+                drv_rate if d.role == 'driver' else con_rate) * 100,
         })
 
     rows.sort(key=lambda r: r['total_revenue'], reverse=True)
@@ -7154,6 +7217,14 @@ def majority_conductor_claims(df, dt, vehicle_id=None):
         DailyLog.log_date.between(df, dt))
     if vehicle_id:
         pair_totals_q = pair_totals_q.filter(DailyLog.vehicle_id == vehicle_id)
+    # A conductor promoted to driver (or otherwise both driving and
+    # conducting this period) is paid for their conducting days directly
+    # — see dual_role_crew_ids — so they can't be "the" conductor of a
+    # driver's whole period, and their days don't count against the
+    # driver's real (post-promotion) conductor either.
+    dual_ids = dual_role_crew_ids(df, dt)
+    if dual_ids:
+        pair_totals_q = pair_totals_q.filter(~DailyLog.conductor_id.in_(dual_ids))
     ranked_pairs = sorted(
         pair_totals_q.group_by(DailyLog.driver_id, DailyLog.conductor_id).all(),
         key=lambda p: (-(p[2] or 0), -(p[3] or 0), p[0], p[1]))
@@ -7221,42 +7292,31 @@ def compute_payroll_earnings(df, dt, vehicle_id=None):
                 'conductors': [],
             })
             continue
-        driven_q = db.session.query(func.sum(DailyLog.gross_revenue),
-                                    func.count(DailyLog.id)).filter(
-            DailyLog.driver_id == d.id,
-            DailyLog.log_date.between(df, dt))
-        conducted_q = db.session.query(func.sum(DailyLog.gross_revenue),
-                                       func.count(DailyLog.id)).filter(
-            DailyLog.conductor_id == d.id,
-            DailyLog.log_date.between(df, dt))
-        garnish_driven_q = db.session.query(func.sum(DailyLog.garnish)).filter(
-            DailyLog.driver_id == d.id,
-            DailyLog.log_date.between(df, dt))
-        garnish_conducted_q = db.session.query(func.sum(DailyLog.garnish)).filter(
-            DailyLog.conductor_id == d.id,
-            DailyLog.log_date.between(df, dt))
-        if vehicle_id:
-            driven_q = driven_q.filter(DailyLog.vehicle_id == vehicle_id)
-            conducted_q = conducted_q.filter(DailyLog.vehicle_id == vehicle_id)
-            garnish_driven_q = garnish_driven_q.filter(DailyLog.vehicle_id == vehicle_id)
-            garnish_conducted_q = garnish_conducted_q.filter(DailyLog.vehicle_id == vehicle_id)
+        def _capacity_sums(col):
+            q = db.session.query(func.sum(DailyLog.gross_revenue), func.count(DailyLog.id),
+                                 func.sum(DailyLog.garnish)).filter(
+                col == d.id, DailyLog.log_date.between(df, dt))
+            if vehicle_id:
+                q = q.filter(DailyLog.vehicle_id == vehicle_id)
+            s_rev, s_days, s_garnish = q.first()
+            return s_rev or 0, s_days or 0, s_garnish or 0
 
-        driven = driven_q.first()
-        conducted = conducted_q.first()
-        garnish_driven = garnish_driven_q.scalar() or 0
-        garnish_conducted = garnish_conducted_q.scalar() or 0
+        drv_rev, drv_days, drv_garnish = _capacity_sums(DailyLog.driver_id)
+        con_rev, con_days, con_garnish = _capacity_sums(DailyLog.conductor_id)
 
-        rev = (driven[0] or 0) + (conducted[0] or 0)
-        days = (driven[1] or 0) + (conducted[1] or 0)
-        garnish = garnish_driven + garnish_conducted
+        rev = drv_rev + con_rev
+        days = drv_days + con_days
+        garnish = drv_garnish + con_garnish
         if days == 0 and not garnish:
             continue
-        rate = d.commission_rate if d.commission_rate is not None else (
-            dr_rate if d.role == 'driver' else co_rate)
-        # Garnish is netted off revenue before commission is calculated, not
-        # deducted from the commission afterwards — the commission percentage
-        # applies to what the crew member actually brought in after garnish.
-        commission = max(rev - garnish, 0) * rate
+        # Each capacity at its own rate — see crew_capacity_rates. Garnish
+        # is netted off revenue before commission is calculated, not
+        # deducted from the commission afterwards — the commission
+        # percentage applies to what the crew member actually brought in
+        # after garnish.
+        drv_rate, con_rate = crew_capacity_rates(d)
+        rate = drv_rate if d.role == 'driver' else con_rate
+        commission = max(drv_rev - drv_garnish, 0) * drv_rate + max(con_rev - con_garnish, 0) * con_rate
         payment_rows = CommissionPayment.query.filter(
             CommissionPayment.driver_id == d.id,
             CommissionPayment.payment_date.between(df, dt)).order_by(CommissionPayment.payment_date).all()
@@ -7280,6 +7340,11 @@ def compute_payroll_earnings(df, dt, vehicle_id=None):
             'payments': payment_rows,
             'outstanding': net_pay - paid,
             'conductors': [],
+            # Per-capacity figures, used below to build each person's own
+            # row (driving + any direct conducting) and nested conductor cuts.
+            'drv': (drv_rev, drv_days, drv_garnish, drv_rate),
+            'con': (con_rev, con_days, con_garnish, con_rate),
+            'role_split': [],
         })
 
     # Real crews are one driver <-> one conductor — they don't rotate — so
@@ -7299,21 +7364,77 @@ def compute_payroll_earnings(df, dt, vehicle_id=None):
     # there — so their own standalone row shows 0 revenue/days/commission
     # here rather than counting it a second time. Real deductions/payments
     # against them still show, since those are owed regardless.
+    #
+    # A conductor promoted to driver mid-period (see dual_role_crew_ids)
+    # gets ONE row of their own, paid pro rata: their conducting days at
+    # the conductor rate plus their driving days at the driver rate. Their
+    # conducting days are taken out of the majority-claim/nesting above
+    # entirely (the driver they conducted for doesn't owe a second
+    # conductor-cut on those days), and only the days they actually drove
+    # anchor the conductor nested under them.
     earnings_by_id = {e['driver'].id: e for e in earnings}
     majority_conductor_for_driver = majority_conductor_claims(df, dt, vehicle_id)
+    dual_ids = dual_role_crew_ids(df, dt)
 
-    grouped, nested_ids = [], set()
+    grouped, nested_ids, own_row_ids = [], set(), set()
     for e in earnings:
-        if e['driver'].role != 'driver':
+        d = e['driver']
+        if d.role == 'other':
             continue
-        majority_id = majority_conductor_for_driver.get(e['driver'].id)
+        is_dual = d.id in dual_ids
+        drv_rev, drv_days, drv_garnish, drv_rate = e['drv']
+        con_rev, con_days, con_garnish, con_rate = e['con']
+        if not (drv_days or drv_garnish or is_dual):
+            continue  # a plain conductor — nested under a driver, or a loose row below
+
+        # Their own row: driving days, plus conducting days only when
+        # they're dual-role (a plain driver's conducting is always 0).
+        drv_comm = max(drv_rev - drv_garnish, 0) * drv_rate
+        con_comm = max(con_rev - con_garnish, 0) * con_rate if is_dual else 0
+        own_con_rev, own_con_days, own_con_garnish = (con_rev, con_days, con_garnish) if is_dual else (0, 0, 0)
+        e['total_revenue'] = drv_rev + own_con_rev
+        e['days_worked'] = drv_days + own_con_days
+        e['garnish'] = drv_garnish + own_con_garnish
+        e['commission'] = drv_comm + con_comm
+        net_rev = max(drv_rev - drv_garnish, 0) + max(own_con_rev - own_con_garnish, 0)
+        if drv_days and own_con_days:
+            # Blended rate so revenue × rate still reproduces the accrued
+            # figure on every export; role_split carries the real breakdown.
+            e['rate_pct'] = e['commission'] / net_rev * 100 if net_rev else drv_rate * 100
+            e['role_split'] = [
+                {'capacity': 'Conductor', 'days': own_con_days, 'revenue': own_con_rev,
+                 'garnish': own_con_garnish, 'rate_pct': con_rate * 100, 'commission': con_comm},
+                {'capacity': 'Driver', 'days': drv_days, 'revenue': drv_rev,
+                 'garnish': drv_garnish, 'rate_pct': drv_rate * 100, 'commission': drv_comm},
+            ]
+        else:
+            e['rate_pct'] = (drv_rate if drv_days or drv_garnish else con_rate) * 100
+        e['net_pay'] = e['commission'] - e['deductions']
+        e['outstanding'] = e['net_pay'] - e['paid']
+        own_row_ids.add(d.id)
+
+        # The conductor-cut nested under them comes only from the days they
+        # drove — minus any days a dual-role crew member conducted, since
+        # that person is already paid for those days on their own row.
+        sub_q = db.session.query(func.sum(DailyLog.gross_revenue), func.count(DailyLog.id),
+                                 func.sum(DailyLog.garnish)).filter(
+            DailyLog.driver_id == d.id, DailyLog.log_date.between(df, dt))
+        if vehicle_id:
+            sub_q = sub_q.filter(DailyLog.vehicle_id == vehicle_id)
+        if dual_ids:
+            sub_q = sub_q.filter(db.or_(DailyLog.conductor_id.is_(None),
+                                        ~DailyLog.conductor_id.in_(dual_ids)))
+        sub_rev, sub_days, sub_garnish = sub_q.first()
+        sub_rev, sub_days, sub_garnish = sub_rev or 0, sub_days or 0, sub_garnish or 0
+
+        majority_id = majority_conductor_for_driver.get(d.id)
         conductor_driver = None
         if majority_id:
             ce = earnings_by_id.get(majority_id)
             conductor_driver = ce['driver'] if ce else Driver.query.get(majority_id)
         if majority_id and conductor_driver:
-            rate = (ce['rate_pct'] if ce else co_rate * 100) / 100
-            commission = max(e['total_revenue'] - e['garnish'], 0) * rate
+            rate = ce['con'][3] if ce else co_rate
+            commission = max(sub_rev - sub_garnish, 0) * rate
             deductions = ce['deductions'] if ce else 0
             deduction_rows = ce['deduction_rows'] if ce else []
             paid = ce['paid'] if ce else 0
@@ -7326,32 +7447,33 @@ def compute_payroll_earnings(df, dt, vehicle_id=None):
                 # guarantees it), already carrying the driver's whole
                 # period figures — this row *is* their whole picture.
                 'driver': conductor_driver, 'is_placeholder': False, 'full': None,
-                'total_revenue': e['total_revenue'], 'days_worked': e['days_worked'], 'rate_pct': rate * 100,
-                'commission': commission, 'garnish': e['garnish'],
+                'total_revenue': sub_rev, 'days_worked': sub_days, 'rate_pct': rate * 100,
+                'commission': commission, 'garnish': sub_garnish,
                 'deductions': deductions, 'deduction_rows': deduction_rows,
                 'net_pay': net_pay, 'paid': paid, 'payments': payments,
                 'outstanding': net_pay - paid,
             })
             nested_ids.add(majority_id)
-        elif e['total_revenue'] or e['days_worked']:
+        elif sub_rev or sub_days:
             # No conductor logged for this driver at all this period, or
             # majority_conductor_claims named one whose Driver row no
             # longer resolves (defensive — majority_conductor_claims
             # already excludes deleted drivers/conductors from winning a
             # claim, but this still can't fall through to a nameless
             # "named" row if some other edge case slips past that).
-            placeholder_commission = max(e['total_revenue'] - e['garnish'], 0) * co_rate
+            placeholder_commission = max(sub_rev - sub_garnish, 0) * co_rate
             e['conductors'].append({
                 'driver': None, 'is_placeholder': True, 'full': None,
-                'total_revenue': e['total_revenue'], 'days_worked': e['days_worked'], 'rate_pct': co_rate * 100,
-                'commission': placeholder_commission, 'garnish': e['garnish'],
+                'total_revenue': sub_rev, 'days_worked': sub_days, 'rate_pct': co_rate * 100,
+                'commission': placeholder_commission, 'garnish': sub_garnish,
                 'deductions': 0, 'deduction_rows': [], 'net_pay': placeholder_commission, 'paid': 0, 'payments': [],
                 'outstanding': placeholder_commission,
             })
         grouped.append(e)
 
     for e in earnings:
-        if e['driver'].role != 'conductor' or e['driver'].id in nested_ids:
+        if (e['driver'].role == 'other' or e['driver'].id in nested_ids
+                or e['driver'].id in own_row_ids):
             continue
         loose = dict(e)
         loose['total_revenue'] = loose['days_worked'] = loose['commission'] = loose['garnish'] = 0
@@ -7406,12 +7528,19 @@ def driver_conductor_match_plan(df, dt, vehicle_id=None):
     conductor_ids = {c for c in majority.values() if c}
     conductors_by_id = {c.id: c for c in Driver.query.filter(Driver.id.in_(conductor_ids)).all()} if conductor_ids else {}
 
+    # Days conducted by a promoted/dual-role crew member are genuine, not
+    # a mis-pairing — never flag (or let the apply step rewrite) those.
+    dual_ids = dual_role_crew_ids(df, dt)
+
     rows = []
     for drv_id in driver_ids:
         target_id = majority.get(drv_id)
         mismatch_q = DailyLog.query.filter(DailyLog.driver_id == drv_id, DailyLog.log_date.between(df, dt))
         if vehicle_id:
             mismatch_q = mismatch_q.filter(DailyLog.vehicle_id == vehicle_id)
+        if dual_ids:
+            mismatch_q = mismatch_q.filter(db.or_(DailyLog.conductor_id.is_(None),
+                                                  ~DailyLog.conductor_id.in_(dual_ids)))
         if target_id:
             mismatch_q = mismatch_q.filter(db.or_(DailyLog.conductor_id != target_id, DailyLog.conductor_id.is_(None)))
         else:
@@ -7498,12 +7627,18 @@ def payroll_resync_conductors_apply():
             date_from=date_from, date_to=date_to, vehicle_id=vehicle_id))
 
     applied = 0
+    dual_ids = dual_role_crew_ids(df, dt)
     for driver_id, conductor_id in resolved:
         logs_q = DailyLog.query.filter(DailyLog.driver_id == driver_id, DailyLog.log_date.between(df, dt))
         if vehicle_id:
             logs_q = logs_q.filter(DailyLog.vehicle_id == vehicle_id)
         for log in logs_q.all():
             if log.conductor_id == conductor_id:
+                continue
+            # Days a since-promoted conductor actually worked stay theirs
+            # (see dual_role_crew_ids) — re-pairing them would move that
+            # pay to whoever conducted after the promotion.
+            if log.conductor_id in dual_ids:
                 continue
             log.conductor_id = conductor_id
             log.updated_by = current_user.id
@@ -8126,7 +8261,7 @@ def _pdf_response(filename, elements, pagesize=A4, margins=14 * mm):
     the Content-Type/Content-Disposition headers."""
     resp = make_response(_pdf_bytes(elements, pagesize=pagesize, margins=margins))
     resp.headers['Content-Type'] = 'application/pdf'
-    resp.headers['Content-Disposition'] = f'attachment; filename={filename}'
+    resp.headers['Content-Disposition'] = attachment_disposition(filename)
     return resp
 
 
@@ -9258,12 +9393,20 @@ def _payslip_elements(display_name, role_label, e, deduction_rows, payment_rows,
     elements.append(Spacer(1, 14))
 
     elements.append(Paragraph('Earnings', styles['Heading3']))
-    elements.append(_pdf_statement_table([
+    earnings_lines = [
         ['Revenue Generated', f"${e['total_revenue']:,.2f}"],
         ['Garnish (netted off before commission)', f"${e['garnish']:,.2f}"],
-        ['Commission Rate', f"{e['rate_pct']:.1f}%"],
-        ['Gross Commission Accrued', f"${e['commission']:,.2f}"],
-    ], bold_indices=(3,)))
+    ]
+    # Promoted mid-period: show each capacity's days/rate/commission so
+    # the pro-rata salary is traceable rather than one blended rate.
+    for s in e.get('role_split') or []:
+        earnings_lines.append([
+            f"As {s['capacity']}: {s['days']} day(s), ${s['revenue']:,.2f} revenue @ {s['rate_pct']:.1f}%",
+            f"${s['commission']:,.2f}"])
+    earnings_lines.append(['Commission Rate' + (' (blended)' if e.get('role_split') else ''),
+                           f"{e['rate_pct']:.1f}%"])
+    earnings_lines.append(['Gross Commission Accrued', f"${e['commission']:,.2f}"])
+    elements.append(_pdf_statement_table(earnings_lines, bold_indices=(len(earnings_lines) - 1,)))
     elements.append(Spacer(1, 14))
 
     elements.append(Paragraph('Deductions', styles['Heading3']))
@@ -9834,15 +9977,19 @@ def export_income():
     df_str, dt_str = df.strftime('%Y-%m-%d'), dt.strftime('%Y-%m-%d')
 
     vehicle_label = 'Consolidated (fleet-wide)'
+    # A single vehicle's statement is named after its plate — e.g.
+    # "AGL 101 Income Statement.pdf"; the consolidated one keeps its
+    # dated name.
+    base_name = f'income_consolidated_{df_str}_to_{dt_str}'
     if vehicle_id:
         v = Vehicle.query.filter_by(id=vehicle_id).first()
         vehicle_label = f'{v.registration} — {v.make} {v.model}' if v else f'Vehicle #{vehicle_id}'
-
-    scope_suffix = f'_vehicle{vehicle_id}' if vehicle_id else '_consolidated'
+        base_name = vehicle_document_name(v.registration if v else '', 'Income Statement',
+                                          fallback=f'Vehicle {vehicle_id}')
 
     if request.args.get('format') == 'pdf':
         elements = _income_statement_pdf(df, dt, vehicle_id or None, vehicle_label)
-        return _pdf_response(f'income{scope_suffix}_{df_str}_to_{dt_str}.pdf', elements)
+        return _pdf_response(f'{base_name}.pdf', elements)
 
     s = compute_income_statement(df, dt, vehicle_id)
     out = io.StringIO()
@@ -9873,7 +10020,7 @@ def export_income():
     out.seek(0)
     resp = make_response(out.getvalue())
     resp.headers['Content-Type'] = 'text/csv'
-    resp.headers['Content-Disposition'] = f'attachment; filename=income{scope_suffix}_{df_str}_to_{dt_str}.csv'
+    resp.headers['Content-Disposition'] = attachment_disposition(f'{base_name}.csv')
     return resp
 
 
@@ -9900,13 +10047,13 @@ def export_income_all_vehicles_zip():
         used_names = set()
         for v in vehicles:
             elements = _income_statement_pdf(df, dt, v.id, f'{v.registration} — {v.make} {v.model}')
-            # Registration is free text — keep it to filesystem-safe
-            # characters so it can't inject a path into the zip, and
-            # de-duplicate in case two plates sanitize to the same name.
-            safe_name = re.sub(r'[^A-Za-z0-9 _-]+', '_', v.registration.strip()).strip(' _') or f'vehicle_{v.id}'
+            # e.g. "AGL 101 Income Statement.pdf" — same name the single-
+            # vehicle Export PDF gives. De-duplicated in case two plates
+            # sanitize to the same name.
+            safe_name = vehicle_document_name(v.registration, 'Income Statement', fallback=f'Vehicle {v.id}')
             filename, n = f'{safe_name}.pdf', 2
             while filename in used_names:
-                filename = f'{safe_name}_{n}.pdf'
+                filename = f'{safe_name} ({n}).pdf'
                 n += 1
             used_names.add(filename)
             zf.writestr(filename, _pdf_bytes(elements))
@@ -14432,6 +14579,86 @@ def approval_cancel(pid):
     db.session.commit()
     flash('Submission withdrawn.', 'info')
     return redirect(url_for('approvals'))
+
+
+# Per-line fields of each kind's multi-line entry form — used to turn a
+# stored payload back into pre-filled lines on the Edit Submission page.
+_POSTING_LINE_FIELDS = {
+    'expense': ('category_id', 'amount', 'description'),
+    'store_purchase': ('part_id', 'quantity', 'unit_cost'),
+}
+
+
+def _posting_form_lines(kind, payload):
+    """[{field: value, ...}, ...] — one dict per line in the stored form,
+    in line order (see form_line_suffixes)."""
+    fields = _POSTING_LINE_FIELDS[kind]
+    return [{f: payload.get(f'{f}{sfx}', '') for f in fields}
+            for sfx in form_line_suffixes(payload, *fields[:2])]
+
+
+@app.route('/approvals/<int:pid>/edit', methods=['GET', 'POST'])
+@login_required
+@_approvals_access_required
+@handle_form_errors
+def approval_edit(pid):
+    """Corrects a still-pending submission before it's approved — by the
+    person who submitted it, or by anyone who could approve it. The edited
+    form goes through the same validation as a new submission and simply
+    replaces what's held for approval; nothing reaches the books until it
+    is approved. Who edited it, and the originally submitted total, are
+    kept on the summary so the approver can see it was changed."""
+    posting = PendingPosting.query.filter_by(id=pid).first_or_404()
+    cfg = POSTING_KINDS.get(posting.kind)
+    is_submitter = posting.submitted_by == current_user.id
+    if not cfg or not (is_submitter or current_user.has_permission(cfg['permission'])):
+        flash('You do not have permission to edit that submission.', 'danger')
+        return redirect(url_for('approvals'))
+    if posting.status != 'pending':
+        flash(f'That submission has already been {posting.status} and can no longer be edited.', 'info')
+        return redirect(url_for('approvals'))
+
+    if request.method == 'POST':
+        # Validated and summarized as the submitter's entry — it is still
+        # theirs, and on approval it's posted under their name.
+        summary, total = cfg['summarize'](request.form, posting.submitted_by)
+        previous = posting.summary_data
+        summary['edited'] = {
+            'by': current_user.username,
+            'at': datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M'),
+            'original_total': previous.get('edited', {}).get('original_total', posting.total_amount),
+        }
+        payload = {k: v for k, v in request.form.items() if k not in _POSTING_PAYLOAD_SKIP}
+        # Only while still pending — so an edit can't land on a submission
+        # someone approved or rejected while this form was open.
+        updated = PendingPosting.query.filter_by(id=posting.id, status='pending').update({
+            'payload': json.dumps(payload), 'summary': json.dumps(summary), 'total_amount': total,
+        }, synchronize_session=False)
+        if updated != 1:
+            db.session.rollback()
+            flash('That submission was reviewed while you were editing it — your changes were not saved.', 'warning')
+            return redirect(url_for('approvals'))
+        log_audit('UPDATE', 'pending_postings', posting.id,
+                  f'Edited pending {cfg["label"].lower()} before approval: '
+                  f'{posting.total_amount:,.2f} -> {total:,.2f}')
+        db.session.commit()
+        flash(f'{cfg["label"]} updated — still awaiting approval.', 'success')
+        return redirect(url_for('approvals'))
+
+    payload = json.loads(posting.payload)
+    lines = _posting_form_lines(posting.kind, payload)
+    if posting.kind == 'expense':
+        headings = ExpenseCategory.query.filter_by(parent_id=None).order_by(ExpenseCategory.name).all()
+        return render_template('finance/expense_form.html', pending=posting, form_data=payload,
+                               pending_lines=lines, headings=headings,
+                               vehicles=Vehicle.query.order_by(Vehicle.registration).all(),
+                               drivers=Driver.query.filter_by(status='active').order_by(Driver.name).all(),
+                               selected_category_id=request.args.get('new_category_id', ''),
+                               today=payload.get('expense_date', ''))
+    return render_template('store/purchase_form.html', pending=posting, form_data=payload,
+                           pending_lines=lines,
+                           parts=SparePart.query.filter_by(status='active').order_by(SparePart.name).all(),
+                           today=payload.get('purchase_date', ''))
 
 
 # ─────────────────────────────────────────────────────────────

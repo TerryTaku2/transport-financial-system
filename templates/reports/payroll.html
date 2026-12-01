@@ -149,7 +149,8 @@
           <td>{{ e.days_worked if e.days_worked is not none else '—' }}</td>
           <td>{{ e.total_revenue|currency if e.total_revenue is not none else '—' }}</td>
           <td class="text-right {% if e.garnish %}text-danger{% endif %}">{{ e.garnish|currency if e.garnish else '—' }}</td>
-          <td>{{ (e.rate_pct|round(1) ~ '%') if e.rate_pct is not none else 'Salary' }}</td>
+          <td>{{ (e.rate_pct|round(1) ~ '%') if e.rate_pct is not none else 'Salary' }}
+            {% if e.role_split %}{% for s in e.role_split %}<div class="form-hint">{{ s.capacity }}: {{ s.days }}d × {{ s.rate_pct|round(1) }}% = {{ s.commission|currency }}</div>{% endfor %}{% endif %}</td>
           <td class="text-right">{{ e.commission|currency }}</td>
           <td class="text-right {% if e.deductions %}text-danger{% endif %}">{{ e.deductions|currency if e.deductions else '—' }}</td>
           <td class="text-right">{{ e.net_pay|currency }}</td>

@@ -1,14 +1,19 @@
 {% extends 'base.html' %}
-{% block title %}{{ 'Edit' if expense else 'Add' }} Expense{% endblock %}
-{% block page_title %}{{ 'Edit' if expense else 'Add' }} Expense{% endblock %}
+{% set heading = 'Edit Pending Expense' if pending else ('Edit Expense' if expense else 'Add Expense') %}
+{% block title %}{{ heading }}{% endblock %}
+{% block page_title %}{{ heading }}{% endblock %}
 
 {% block content %}
 <div class="page-header">
   <div>
-    <h1>{{ 'Edit' if expense else 'Add' }} Expense</h1>
-    <div class="subtitle">Overhead not covered by fuel or maintenance logs</div>
+    <h1>{{ heading }}</h1>
+    <div class="subtitle">{% if pending %}Submitted by {{ pending.submitter.username if pending.submitter else '—' }} — correct it before it's approved. Nothing is saved to the books until then.{% else %}Overhead not covered by fuel or maintenance logs{% endif %}</div>
   </div>
+  {% if pending %}
+  <a href="{{ url_for('approvals') }}" class="btn btn-outline"><i data-feather="arrow-left"></i> Back to Approvals</a>
+  {% else %}
   <a href="{{ url_for('expenses_list') }}" class="btn btn-outline"><i data-feather="arrow-left"></i> Back to Expenses</a>
+  {% endif %}
 </div>
 
 <!-- Owns the "Category not listed? Add it" fields below, which live
@@ -21,14 +26,16 @@
 
 <div class="card">
   <div class="card-body">
-    <form method="POST" data-offline-form>
+    <form method="POST" {% if not pending %}data-offline-form{% endif %}>
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       {#- Adding: each line posts indexed fields (category_id_0, amount_0,
           description_0, ...) so several expenses for the same vehicle can be
           saved at once. Indexed rather than repeated `amount[]` names because
           offline.js flattens the form with Object.fromEntries, which keeps
-          only the last value of a repeated name. Editing: one plain line. -#}
-      {% set sfx = '' if expense else '_0' %}
+          only the last value of a repeated name. Editing a saved expense: one
+          plain line. Editing a pending submission: its stored lines, pre-filled. -#}
+      {% set fd = form_data or {} %}
+      {% set lines = pending_lines if pending_lines else [{}] %}
       <div class="form-grid mb-16">
         <div class="form-group">
           <label>Date<span class="req">*</span></label>
@@ -39,7 +46,7 @@
           <select name="vehicle_id" data-refdata="vehicles">
             <option value="">Not vehicle-specific</option>
             {% for v in vehicles %}
-            <option value="{{ v.id }}" {% if expense and expense.vehicle_id == v.id %}selected{% endif %}>{{ v.registration }}</option>
+            <option value="{{ v.id }}" {% if (expense and expense.vehicle_id == v.id) or fd.get('vehicle_id')|string == v.id|string %}selected{% endif %}>{{ v.registration }}</option>
             {% endfor %}
           </select>
           {% if not expense %}<div class="form-hint">Applies to every expense line below.</div>{% endif %}
@@ -49,7 +56,7 @@
           <select name="driver_id" data-refdata="drivers">
             <option value="">Not driver-specific</option>
             {% for d in drivers %}
-            <option value="{{ d.id }}" {% if expense and expense.driver_id == d.id %}selected{% endif %}>{{ d.name }}</option>
+            <option value="{{ d.id }}" {% if (expense and expense.driver_id == d.id) or fd.get('driver_id')|string == d.id|string %}selected{% endif %}>{{ d.name }}</option>
             {% endfor %}
           </select>
           <div class="form-hint">Select a driver if this expense was incurred by them while away — it feeds the Fleet Reconciliation report.</div>
@@ -58,9 +65,12 @@
 
       <div id="expense-lines" {% if not expense %}data-line-items data-line-title="Expense"{% endif %}>
        <div data-lines>
+        {% for line in lines %}
+        {% set sel = line.get('category_id') or selected_category_id %}
+        {% set sfx = '' if expense else '_' ~ loop.index0 %}
         <div class="expense-line" data-line style="border:1px solid var(--border, #e2e8f0);border-radius:8px;padding:12px;margin-bottom:12px;">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-            <strong data-line-title>{{ 'Expense' if expense else 'Expense 1' }}</strong>
+            <strong data-line-title>{{ 'Expense' if expense else 'Expense ' ~ loop.index }}</strong>
             {% if not expense %}
             <button type="button" class="btn btn-outline btn-xs" data-remove-line style="display:none;"><i data-feather="x"></i> Remove</button>
             {% endif %}
@@ -72,27 +82,28 @@
                 {% for h in headings %}
                 {% if h.children %}
                 <optgroup label="{{ h.name }}">
-                  <option value="{{ h.id }}" data-default-amount="{{ h.default_amount or '' }}" {% if selected_category_id|string == h.id|string %}selected{% endif %}>{{ h.name }} (general)</option>
+                  <option value="{{ h.id }}" data-default-amount="{{ h.default_amount or '' }}" {% if sel|string == h.id|string %}selected{% endif %}>{{ h.name }} (general)</option>
                   {% for c in h.children|sort(attribute='name') %}
-                  <option value="{{ c.id }}" data-default-amount="{{ c.default_amount or '' }}" {% if selected_category_id|string == c.id|string %}selected{% endif %}>{{ c.name }}</option>
+                  <option value="{{ c.id }}" data-default-amount="{{ c.default_amount or '' }}" {% if sel|string == c.id|string %}selected{% endif %}>{{ c.name }}</option>
                   {% endfor %}
                 </optgroup>
                 {% else %}
-                <option value="{{ h.id }}" data-default-amount="{{ h.default_amount or '' }}" {% if selected_category_id|string == h.id|string %}selected{% endif %}>{{ h.name }}</option>
+                <option value="{{ h.id }}" data-default-amount="{{ h.default_amount or '' }}" {% if sel|string == h.id|string %}selected{% endif %}>{{ h.name }}</option>
                 {% endif %}
                 {% endfor %}
               </select>
             </div>
             <div class="form-group">
               <label>Amount (USD)<span class="req">*</span></label>
-              <input type="number" name="amount{{ sfx }}" data-field="amount" data-expense-amount step="any" min="0" required placeholder="0.00" value="{{ expense.amount if expense }}">
+              <input type="number" name="amount{{ sfx }}" data-field="amount" data-expense-amount step="any" min="0" required placeholder="0.00" value="{{ expense.amount if expense else line.get('amount', '') }}">
             </div>
           </div>
           <div class="form-group" style="margin-top:8px;">
             <label>Description</label>
-            <textarea name="description{{ sfx }}" data-field="description" rows="2">{{ expense.description or '' if expense }}</textarea>
+            <textarea name="description{{ sfx }}" data-field="description" rows="2">{{ (expense.description or '') if expense else line.get('description', '') }}</textarea>
           </div>
         </div>
+        {% endfor %}
        </div>
 
       {% if not expense %}
@@ -107,7 +118,7 @@
         <summary class="form-hint" style="cursor:pointer;">Category not listed? Add it</summary>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px;">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" form="expense-category-quick-add">
-          <input type="hidden" name="redirect_to" value="{{ url_for('expense_edit', eid=expense.id) if expense else url_for('expense_add') }}" form="expense-category-quick-add">
+          <input type="hidden" name="redirect_to" value="{{ url_for('approval_edit', pid=pending.id) if pending else (url_for('expense_edit', eid=expense.id) if expense else url_for('expense_add')) }}" form="expense-category-quick-add">
           <select name="parent_id" form="expense-category-quick-add" style="padding:6px;">
             <option value="">New Heading (top-level)</option>
             {% for h in headings %}
@@ -120,8 +131,8 @@
       </details>
 
       <div class="btn-group">
-        <button type="submit" class="btn btn-primary"><i data-feather="save"></i> {{ 'Save Expense' if expense else 'Submit for Approval' }}</button>
-        <a href="{{ url_for('expenses_list') }}" class="btn btn-outline">Cancel</a>
+        <button type="submit" class="btn btn-primary"><i data-feather="save"></i> {{ 'Save Changes' if pending else ('Save Expense' if expense else 'Submit for Approval') }}</button>
+        <a href="{{ url_for('approvals') if pending else url_for('expenses_list') }}" class="btn btn-outline">Cancel</a>
       </div>
     </form>
   </div>

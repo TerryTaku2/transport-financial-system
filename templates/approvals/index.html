@@ -12,6 +12,12 @@
     <li>{{ line.label }}{% if line.description %} — {{ line.description }}{% endif %}: <strong>{{ line.amount|currency }}</strong></li>
     {% endfor %}
   </ul>
+  {% if data.get('edited') %}
+  <div class="form-hint" style="margin:4px 0 0;">
+    <span class="badge badge-amber">Edited</span>
+    by {{ data.edited.by }} on {{ data.edited.at }}{% if data.edited.original_total != p.total_amount %} &middot; originally submitted as {{ data.edited.original_total|currency }}{% endif %}
+  </div>
+  {% endif %}
 {% endmacro %}
 
 {% macro status_badge(p) %}
@@ -25,7 +31,7 @@
 <div class="page-header">
   <div>
     <h1>Approvals</h1>
-    <div class="subtitle">Expenses and store purchases are only saved once a second user approves them. Nothing below affects the books or stock until then.</div>
+    <div class="subtitle">Expenses and store purchases are only saved once a second user approves them. Nothing below affects the books or stock until then. A pending submission can be edited — by whoever submitted it or by a reviewer — before it's approved.</div>
   </div>
 </div>
 
@@ -51,6 +57,7 @@
               <input type="text" name="note" maxlength="500" placeholder="Note (optional, shown to the submitter)">
               <div class="actions">
                 <button type="submit" formaction="{{ url_for('approval_approve', pid=p.id) }}" class="btn btn-primary btn-xs"><i data-feather="check"></i> Approve &amp; Save</button>
+                <a href="{{ url_for('approval_edit', pid=p.id) }}" class="btn btn-outline btn-xs"><i data-feather="edit-2"></i> Edit</a>
                 <button type="submit" formaction="{{ url_for('approval_reject', pid=p.id) }}" class="btn btn-danger btn-xs"><i data-feather="x"></i> Reject</button>
               </div>
             </form>
@@ -86,10 +93,13 @@
           </td>
           <td>
             {% if p.status == 'pending' %}
-            <form method="POST" action="{{ url_for('approval_cancel', pid=p.id) }}" data-confirm="Withdraw this submission? Nothing will be saved." style="margin:0;">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-              <button class="btn btn-outline btn-xs">Withdraw</button>
-            </form>
+            <div class="actions">
+              <a href="{{ url_for('approval_edit', pid=p.id) }}" class="btn btn-outline btn-xs"><i data-feather="edit-2"></i> Edit</a>
+              <form method="POST" action="{{ url_for('approval_cancel', pid=p.id) }}" data-confirm="Withdraw this submission? Nothing will be saved." style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button class="btn btn-outline btn-xs">Withdraw</button>
+              </form>
+            </div>
             {% endif %}
           </td>
         </tr>
