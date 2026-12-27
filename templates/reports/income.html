@@ -21,6 +21,11 @@
   <a href="{{ url_for('export_income', date_from=date_from, date_to=date_to, vehicle_id=vehicle_id, format='pdf') }}" class="btn btn-outline">
     <i data-feather="file-text"></i> Export PDF
   </a>
+  {% if current_user.has_permission('finance') %}
+  <a href="{{ url_for('income_adjustment_add', recorded_date=date_to, vehicle_id=vehicle_id) }}" class="btn btn-primary">
+    <i data-feather="plus"></i> Add Adjustment
+  </a>
+  {% endif %}
   {#- Submits the filter form below to the ZIP export, so it uses whatever
       From/To dates are entered right now — even before clicking Generate. -#}
   <button type="submit" form="income-filter" formaction="{{ url_for('export_income_all_vehicles_zip') }}" class="btn btn-outline"
@@ -49,6 +54,13 @@
   </div>
   <button type="submit" class="btn btn-primary"><i data-feather="filter"></i> Generate</button>
 </form>
+
+{% set awaiting = pending_posting_count('income_adjustment') %}
+{% if awaiting and current_user.has_permission('finance') %}
+<div class="form-hint mb-16">
+  {{ awaiting }} adjustment{{ 's' if awaiting != 1 }} awaiting approval, not included below. <a href="{{ url_for('approvals') }}">Open Approvals</a>
+</div>
+{% endif %}
 
 <div class="kpi-grid">
   <div class="kpi-card kpi-blue">
@@ -138,6 +150,44 @@
         {% endif %}
         {% endfor %}
         <tr><td><strong>Total Operating Expenses</strong></td><td class="text-right"><strong>({{ total_expenses|currency }})</strong></td></tr>
+        {% if adjustments %}
+        <tr><td><strong>Profit Before Adjustments</strong></td><td class="text-right"><strong>{{ profit_before_adjustments|currency }}</strong></td></tr>
+        <tr>
+          <td>Prior-Period Adjustments (net)</td>
+          <td class="text-right {% if adjustments_total < 0 %}text-danger{% else %}text-success{% endif %}">{{ adjustments_total|currency }}</td>
+        </tr>
+        <tr>
+          <td colspan="2" style="padding:0;background:var(--hover-bg);">
+            <table style="margin:0;">
+              <thead>
+                <tr><th>Actual Date</th><th>Recorded</th><th>Vehicle</th><th>Description</th><th class="text-right">Effect on Profit</th>{% if current_user.role == 'admin' %}<th></th>{% endif %}</tr>
+              </thead>
+              <tbody>
+                {% for a in adjustments %}
+                <tr>
+                  <td>{{ a.transaction_date.strftime('%d %b %Y') }}</td>
+                  <td>{{ a.recorded_date.strftime('%d %b %Y') }}</td>
+                  <td>{{ a.vehicle.registration if a.vehicle else '—' }}</td>
+                  <td>{{ a.description }}</td>
+                  <td class="text-right {% if a.effect == 'subtract' %}text-danger{% else %}text-success{% endif %}">{% if a.effect == 'subtract' %}({{ a.amount|currency }}){% else %}{{ a.amount|currency }}{% endif %}</td>
+                  {% if current_user.role == 'admin' %}
+                  <td>
+                    <div class="actions">
+                      <a href="{{ url_for('income_adjustment_edit', aid=a.id) }}" class="btn btn-outline btn-xs">Edit</a>
+                      <form method="POST" action="{{ url_for('income_adjustment_delete', aid=a.id) }}" data-confirm="Delete this adjustment? Net profit for this period will change." style="margin:0;">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button class="btn btn-danger btn-xs">Delete</button>
+                      </form>
+                    </div>
+                  </td>
+                  {% endif %}
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </td>
+        </tr>
+        {% endif %}
         <tr class="summary-row"><td>NET PROFIT</td><td class="text-right">{{ net_profit|currency }}</td></tr>
       </tbody>
     </table>
@@ -203,6 +253,7 @@ document.querySelectorAll('.expense-row-toggle').forEach(function (row) {
           <th class="text-right">Maintenance</th>
           <th class="text-right">Expenses</th>
           <th class="text-right">Wages</th>
+          <th class="text-right">Adjustments</th>
           <th class="text-right">Net Profit</th>
           <th class="text-right">Margin</th>
           <th></th>
@@ -216,6 +267,7 @@ document.querySelectorAll('.expense-row-toggle').forEach(function (row) {
           <td class="text-right">({{ row.maintenance|currency }})</td>
           <td class="text-right">({{ row.expenses|currency }})</td>
           <td class="text-right">({{ row.wages|currency }})</td>
+          <td class="text-right">{{ row.adjustments|currency }}</td>
           <td class="text-right {% if row.net_profit < 0 %}text-danger{% else %}text-success{% endif %}"><strong>{{ row.net_profit|currency }}</strong></td>
           <td class="text-right">{{ row.margin|pct }}</td>
           <td><a href="{{ url_for('report_income', date_from=date_from, date_to=date_to, vehicle_id=row.vehicle.id) }}" class="btn btn-outline btn-xs">View</a></td>

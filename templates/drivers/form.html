@@ -62,6 +62,17 @@
           </select>
           <div class="form-hint">Which driver this conductor normally works with — used to auto-select them when logging a trip for that driver.</div>
         </div>
+        {% if current_user.role == 'admin' %}
+        <div class="form-group" id="pairing-backdate-group">
+          <label>Apply Pairing From (optional)</label>
+          <input type="date" name="pairing_from" max="{{ today }}">
+          <label style="display:flex;gap:6px;align-items:center;margin-top:8px;font-weight:normal;">
+            <input type="checkbox" name="pairing_replace" value="1" style="width:auto;">
+            Also replace conductors already recorded
+          </label>
+          <div class="form-hint">Puts this conductor on the driver's past trips from this date, which changes payroll for those days. Unticked, only trips with no conductor are filled. Ticked, this conductor is also taken off other drivers' trips on the same dates. Leave the date blank to affect new trips only.</div>
+        </div>
+        {% endif %}
         <div class="form-group">
           <label>Phone</label>
           <input type="text" name="phone" value="{{ driver.phone if driver else '' }}">
@@ -125,6 +136,8 @@
 function toggleCrewFields() {
   var role = document.getElementById('role-select').value;
   document.getElementById('paired-driver-group').style.display = role === 'conductor' ? '' : 'none';
+  var backdate = document.getElementById('pairing-backdate-group');
+  if (backdate) backdate.style.display = role === 'conductor' ? '' : 'none';
   document.getElementById('position-group').style.display = role === 'other' ? '' : 'none';
   document.getElementById('salary-group').style.display = role === 'other' ? '' : 'none';
   document.getElementById('license-group').style.display = role === 'other' ? 'none' : '';

@@ -58,6 +58,7 @@
           <th class="text-right">Entries</th>
           <th class="text-right">Revenue</th>
           <th class="text-right">Expenses</th>
+          <th class="text-right">Adjustments</th>
           <th class="text-right">Net Profit</th>
           <th></th>
         </tr>
@@ -69,6 +70,7 @@
           <td class="text-right">{{ s.count }}</td>
           <td class="text-right">{{ s.revenue|currency }}</td>
           <td class="text-right">{{ s.expenses|currency }}</td>
+          <td class="text-right">{{ s.adjustments|currency }}</td>
           <td class="text-right">{{ s.net_profit|currency }}</td>
           <td class="text-right">
             {% if s.name == 'Fleet Operations' %}
@@ -86,6 +88,7 @@
           <td></td>
           <td class="text-right">{{ totals.revenue|currency }}</td>
           <td class="text-right">{{ totals.expenses|currency }}</td>
+          <td class="text-right">{{ totals.adjustments|currency }}</td>
           <td class="text-right">{{ totals.net_profit|currency }}</td>
           <td></td>
         </tr>

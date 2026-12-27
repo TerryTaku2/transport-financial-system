@@ -58,7 +58,7 @@
     <div class="kpi-icon">💰</div>
     <div class="kpi-label">Net Profit (Period)</div>
     <div class="kpi-value">{{ month_profit|currency }}</div>
-    <div class="kpi-sub">After all operational costs</div>
+    <div class="kpi-sub">After all operational costs{% if month_adjustments %}, incl. {{ month_adjustments|currency }} prior-period adjustments{% endif %}</div>
   </div>
 </div>
 

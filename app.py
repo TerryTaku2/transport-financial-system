@@ -29,6 +29,7 @@ from datetime import datetime, date, timedelta, timezone
 from functools import wraps
 from types import SimpleNamespace
 from urllib.parse import quote
+from xml.sax.saxutils import escape as xml_escape
 
 import click
 import openpyxl
@@ -1106,6 +1107,42 @@ class Expense(db.Model):
     driver = db.relationship('Driver')
 
 
+class IncomeAdjustment(db.Model):
+    """A correction, booked in the current period, for an error made in an
+    earlier one — so an already-reported period isn't reopened. It adds to
+    or subtracts from net profit on the income statement covering
+    recorded_date; transaction_date is when the original transaction
+    actually happened and is shown for reference only. vehicle_id is
+    optional: untagged adjustments only appear fleet-wide."""
+    __tablename__ = 'income_adjustments'
+    __table_args__ = (
+        db.Index('ix_income_adjustments_recorded', 'recorded_date'),
+    )
+    id = db.Column(db.Integer, primary_key=True)
+    # 'add' or 'subtract' — amount itself is always positive.
+    effect = db.Column(db.String(10), nullable=False)
+    amount = db.Column(db.Float, nullable=False)
+    transaction_date = db.Column(db.Date, nullable=False)
+    recorded_date = db.Column(db.Date, nullable=False, default=date.today)
+    vehicle_id = db.Column(db.Integer, db.ForeignKey('vehicles.id'), nullable=True)
+    description = db.Column(db.Text, nullable=False)
+    created_by = db.Column(db.Integer, db.ForeignKey('users.id'))
+    created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    updated_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    sync_uuid = db.Column(db.String(36), unique=True, index=True)
+    pending_push = db.Column(db.Boolean, default=False)
+    last_modified_site = db.Column(db.String(50))
+    deleted_at = db.Column(db.DateTime, nullable=True)
+    last_synced_updated_at = db.Column(db.DateTime, nullable=True)
+    server_touched_at = db.Column(db.DateTime, nullable=True)
+
+    vehicle = db.relationship('Vehicle')
+
+    @property
+    def signed_amount(self):
+        return -self.amount if self.effect == 'subtract' else self.amount
+
+
 class Budget(db.Model):
     __tablename__ = 'budgets'
     id = db.Column(db.Integer, primary_key=True)
@@ -1681,7 +1718,7 @@ class StoreAdjustment(db.Model):
 
 class PendingPosting(db.Model):
     """Maker-checker staging for postings that need a second user's
-    approval (Expenses and Spares Store purchases — see POSTING_KINDS).
+    approval (Expenses, Spares Store purchases, income adjustments — see POSTING_KINDS).
     A submission is held here as the submitted form fields and nothing is
     written to the books — no Expense/StorePurchase rows, no stock-on-hand
     or average-cost change — until a *different* user with the same
@@ -2957,6 +2994,98 @@ def resolve_conductor(driver, vehicle_id):
     return None
 
 
+def apply_pairing_from_date(conductor, from_date, replace):
+    """Backdates a conductor's pairing: puts them on every trip their
+    paired driver logged on or after from_date (payroll follows DailyLog.
+    conductor_id, so changing Driver.paired_driver_id alone only affects
+    trips logged from now on). Caller commits.
+
+    Without `replace` only trips with no conductor are filled. With it, a
+    different conductor is replaced, and this conductor is taken off any
+    other driver's trips on the same dates so they aren't on two crews in
+    one day. Never touched either way: days this conductor was driving
+    themselves, and days conducted by someone since promoted to driver
+    (see dual_role_crew_ids).
+
+    Returns (updated, skipped, cleared) trip counts."""
+    end = date.max
+    logs = DailyLog.query.filter(DailyLog.driver_id == conductor.paired_driver_id,
+                                 DailyLog.log_date >= from_date).order_by(DailyLog.log_date).all()
+    own_driving_dates = {row[0] for row in db.session.query(DailyLog.log_date).filter(
+        DailyLog.driver_id == conductor.id, DailyLog.log_date >= from_date).distinct()}
+    elsewhere = defaultdict(list)
+    for log in DailyLog.query.filter(
+            DailyLog.conductor_id == conductor.id, DailyLog.log_date >= from_date,
+            db.or_(DailyLog.driver_id != conductor.paired_driver_id, DailyLog.driver_id.is_(None))).all():
+        elsewhere[log.log_date].append(log)
+    dual_ids = dual_role_crew_ids(from_date, end) - {conductor.id}
+
+    now = datetime.now(timezone.utc)
+    history = []
+
+    def _set(log, conductor_id):
+        if log.conductor_id is not None:
+            history.append(f'#{log.id} was {log.conductor_id}')
+        log.conductor_id = conductor_id
+        log.updated_by = current_user.id
+        log.updated_at = now
+        touch_sync_fields(log)
+
+    updated = skipped = cleared = 0
+    for log in logs:
+        if log.conductor_id == conductor.id:
+            continue
+        if (log.log_date in own_driving_dates or log.conductor_id in dual_ids
+                or (not replace and (log.conductor_id is not None or log.log_date in elsewhere))):
+            skipped += 1
+            continue
+        for other in elsewhere.pop(log.log_date, []):
+            _set(other, None)
+            cleared += 1
+        _set(log, conductor.id)
+        updated += 1
+
+    if updated:
+        # Previous conductor ids are kept so a mistaken backdate can be undone.
+        log_audit('UPDATE', 'daily_logs', None,
+                  f'Backdated pairing of conductor {conductor.name} with driver #{conductor.paired_driver_id} '
+                  f'to {from_date}: {updated} log(s) set, {cleared} cleared from other drivers'
+                  + (f' ({"; ".join(history)})' if history else ''))
+    return updated, skipped, cleared
+
+
+def read_pairing_backdate(form, paired_driver_id):
+    """(from_date, replace) from the crew form's backdating fields, or
+    (None, False) when they were left blank."""
+    from_date = parse_date((form.get('pairing_from') or '').strip())
+    if from_date is None:
+        return None, False
+    if current_user.role != 'admin':
+        raise ValueError('Only an admin can apply a pairing to past trips.')
+    if not paired_driver_id:
+        raise ValueError('Choose the driver this conductor works under before backdating the pairing.')
+    if from_date > date.today():
+        raise ValueError('The pairing start date cannot be in the future.')
+    return from_date, form.get('pairing_replace') == '1'
+
+
+def flash_pairing_backdate(conductor, from_date, result):
+    updated, skipped, cleared = result
+    msg = f'Pairing applied from {from_date.strftime("%d %b %Y")}: {updated} past trip(s) updated.'
+    if cleared:
+        msg += f' {cleared} trip(s) under other drivers on those dates now have no conductor.'
+    flash(msg, 'success' if updated else 'info')
+    if skipped:
+        flash(f'{skipped} trip(s) were left unchanged because another conductor was already recorded, '
+              f'or {conductor.name} was recorded on another crew or driving that day.', 'warning')
+    others = Driver.query.filter(
+        Driver.paired_driver_id == conductor.paired_driver_id, Driver.id != conductor.id,
+        Driver.role == 'conductor', Driver.status == 'active').order_by(Driver.name).all()
+    if others:
+        flash(f'Also paired to the same driver: {", ".join(o.name for o in others)}. Remove the old pairing, '
+              f'or new trips may still be given to them.', 'warning')
+
+
 def check_unique(model, field_name, value, label=None, exclude_id=None):
     """Raise a friendly ValueError if another row already has this value,
     instead of letting the DB's UNIQUE constraint crash with a 500."""
@@ -3504,6 +3633,7 @@ def dashboard():
     month_revenue = stmt['gross_revenue']
     month_expenses = stmt['total_expenses']
     month_profit = stmt['net_profit']
+    month_adjustments = stmt['adjustments_total']
 
     active_vehicles = Vehicle.query.filter_by(status='active').count()
     active_drivers = Driver.query.filter_by(status='active').count()
@@ -3585,7 +3715,7 @@ def dashboard():
 
     return render_template('dashboard.html',
         today_revenue=today_revenue, month_revenue=month_revenue,
-        month_expenses=month_expenses, month_profit=month_profit,
+        month_expenses=month_expenses, month_profit=month_profit, month_adjustments=month_adjustments,
         active_vehicles=active_vehicles, active_drivers=active_drivers,
         active_routes=active_routes,
         expiring_docs=expiring_docs, expired_docs=expired_docs, valid_docs=valid_docs,
@@ -3894,6 +4024,8 @@ def driver_add():
         if id_number:
             check_unique(Driver, 'id_number', id_number, label='ID number')
         paired_driver_id = form_int(request.form, 'paired_driver_id', required=False) if role == 'conductor' else None
+        pairing_from, pairing_replace = (
+            read_pairing_backdate(request.form, paired_driver_id) if role == 'conductor' else (None, False))
         salary_input = form_float(request.form, 'salary', required=False, min_value=0) if role == 'other' else None
         d = Driver(
             name=request.form['name'].strip(),
@@ -3915,13 +4047,17 @@ def driver_add():
         db.session.flush()
         log_audit('CREATE', 'drivers', d.id, f'Added driver {d.name}')
         touch_sync_fields(d)
+        backdated = apply_pairing_from_date(d, pairing_from, pairing_replace) if pairing_from else None
         db.session.commit()
+        if backdated:
+            flash_pairing_backdate(d, pairing_from, backdated)
         flash(f'Driver {d.name} registered.', 'success')
         return redirect(url_for('drivers'))
     eligible_drivers = Driver.query.filter_by(role='driver', status='active').order_by(Driver.name).all()
     all_vehicles = Vehicle.query.filter_by(status='active').order_by(Vehicle.registration).all()
     return render_template('drivers/form.html', driver=None, action='Register',
-                           eligible_drivers=eligible_drivers, vehicles=all_vehicles)
+                           eligible_drivers=eligible_drivers, vehicles=all_vehicles,
+                           today=date.today().strftime('%Y-%m-%d'))
 
 
 @app.route('/drivers/<int:did>/edit', methods=['GET', 'POST'])
@@ -3942,6 +4078,8 @@ def driver_edit(did):
         paired_driver_id = form_int(request.form, 'paired_driver_id', required=False) if role == 'conductor' else None
         if paired_driver_id == d.id:
             raise ValueError('A conductor cannot be paired with themself.')
+        pairing_from, pairing_replace = (
+            read_pairing_backdate(request.form, paired_driver_id) if role == 'conductor' else (None, False))
         salary_input = form_float(request.form, 'salary', required=False, min_value=0) if role == 'other' else None
         d.name = request.form['name'].strip()
         d.license_number = license_number
@@ -3959,13 +4097,17 @@ def driver_edit(did):
         d.next_of_kin_relationship = request.form.get('next_of_kin_relationship', '').strip()
         log_audit('UPDATE', 'drivers', d.id, f'Updated driver {d.name}')
         touch_sync_fields(d)
+        backdated = apply_pairing_from_date(d, pairing_from, pairing_replace) if pairing_from else None
         db.session.commit()
+        if backdated:
+            flash_pairing_backdate(d, pairing_from, backdated)
         flash(f'Driver {d.name} updated.', 'success')
         return redirect(url_for('drivers'))
     eligible_drivers = Driver.query.filter_by(role='driver', status='active').order_by(Driver.name).all()
     all_vehicles = Vehicle.query.filter_by(status='active').order_by(Vehicle.registration).all()
     return render_template('drivers/form.html', driver=d, action='Edit',
-                           eligible_drivers=eligible_drivers, vehicles=all_vehicles)
+                           eligible_drivers=eligible_drivers, vehicles=all_vehicles,
+                           today=date.today().strftime('%Y-%m-%d'))
 
 
 @app.route('/drivers/<int:did>/delete', methods=['POST'])
@@ -7003,10 +7145,43 @@ def statement_revenue_line_items(df, dt, vehicle_id=None):
     return items
 
 
+def income_adjustments_for(df, dt, vehicle_id=None):
+    """Prior-period adjustments recorded in [df, dt] — every one of them
+    fleet-wide, or just those tagged to one vehicle."""
+    q = IncomeAdjustment.query.filter(IncomeAdjustment.recorded_date.between(df, dt))
+    if vehicle_id:
+        q = q.filter(IncomeAdjustment.vehicle_id == vehicle_id)
+    return q.order_by(IncomeAdjustment.recorded_date, IncomeAdjustment.transaction_date,
+                      IncomeAdjustment.id).all()
+
+
+def adjustment_money(x):
+    """Signed money for adjustment figures: +$50.00 / -$50.00."""
+    return f"{'-' if x < 0 else '+' if x > 0 else ''}${abs(x):,.2f}"
+
+
+ADJUSTMENT_EXPORT_HEADER = ['Actual Date', 'Recorded', 'Vehicle', 'Description', 'Effect on Profit']
+
+
+def _adjustments_pdf_table(adjustments):
+    body = _pdf_styles()['BodyText']
+    return _pdf_table([ADJUSTMENT_EXPORT_HEADER] + [[
+        a.transaction_date.strftime('%d %b %Y'), a.recorded_date.strftime('%d %b %Y'),
+        a.vehicle.registration if a.vehicle else '—', Paragraph(xml_escape(a.description), body),
+        adjustment_money(a.signed_amount),
+    ] for a in adjustments], bold_last_row=False, col_widths=[70, 70, 75, 185, 90])
+
+
+def _write_adjustments_csv(w, adjustments):
+    w.writerow(ADJUSTMENT_EXPORT_HEADER)
+    for a in adjustments:
+        w.writerow([a.transaction_date, a.recorded_date, a.vehicle.registration if a.vehicle else '',
+                    a.description, f'{a.signed_amount:.2f}'])
+
+
 def vehicle_activity_totals(df, dt):
-    """(revenue, maintenance, expenses, spares) — four {vehicle_id: total}
-    dicts for [df, dt], one grouped query each rather than four queries
-    per vehicle."""
+    """(revenue, maintenance, expenses, spares, adjustments) — five {vehicle_id: total}
+    dicts for [df, dt], one query each rather than one per vehicle."""
     rev = dict(db.session.query(DailyLog.vehicle_id, func.sum(DailyLog.gross_revenue))
                .filter(DailyLog.log_date.between(df, dt)).group_by(DailyLog.vehicle_id).all())
     maint = dict(db.session.query(MaintenanceLog.vehicle_id, func.sum(MaintenanceLog.total_cost))
@@ -7017,7 +7192,11 @@ def vehicle_activity_totals(df, dt):
     spares = dict(db.session.query(StoreSale.vehicle_id, func.sum(StoreSale.total_amount))
                   .filter(StoreSale.sale_date.between(df, dt), StoreSale.vehicle_id.isnot(None))
                   .group_by(StoreSale.vehicle_id).all())
-    return rev, maint, exp, spares
+    adjustments = defaultdict(float)
+    for a in income_adjustments_for(df, dt):
+        if a.vehicle_id is not None:
+            adjustments[a.vehicle_id] += a.signed_amount
+    return rev, maint, exp, spares, adjustments
 
 
 def vehicles_with_activity(df, dt):
@@ -7062,7 +7241,10 @@ def compute_income_statement(df, dt, vehicle_id=None, include_vehicle_breakdown=
     _, payroll_commissions, _, _, _, _ = compute_payroll_earnings(df, dt, vehicle_id or None)
 
     total_expenses = maintenance_cost + vehicle_expenses + general_expenses + spares_cost + payroll_commissions
-    net_profit = gross_revenue - total_expenses
+    adjustments = income_adjustments_for(df, dt, vehicle_id or None)
+    adjustments_total = sum(a.signed_amount for a in adjustments)
+    profit_before_adjustments = gross_revenue - total_expenses
+    net_profit = profit_before_adjustments + adjustments_total
     profit_margin = (net_profit / gross_revenue * 100) if gross_revenue else 0
 
     # Same four totals as vehicle_income_totals(df, dt, v.id), but grouped
@@ -7071,14 +7253,15 @@ def compute_income_statement(df, dt, vehicle_id=None, include_vehicle_breakdown=
     # the dashboard, which doesn't even use vehicle_breakdown and was
     # paying that cost for nothing on its every single load).
     vehicle_breakdown = []
-    rev_by_vehicle, maint_by_vehicle, exp_by_vehicle, spares_by_vehicle = (
-        vehicle_activity_totals(df, dt) if include_vehicle_breakdown else ({}, {}, {}, {}))
+    rev_by_vehicle, maint_by_vehicle, exp_by_vehicle, spares_by_vehicle, adj_by_vehicle = (
+        vehicle_activity_totals(df, dt) if include_vehicle_breakdown else ({}, {}, {}, {}, {}))
     for v in (Vehicle.query.order_by(Vehicle.registration).all() if include_vehicle_breakdown else []):
         v_rev = rev_by_vehicle.get(v.id) or 0
         v_maint = maint_by_vehicle.get(v.id) or 0
         v_exp = exp_by_vehicle.get(v.id) or 0
         v_spares = spares_by_vehicle.get(v.id) or 0
-        if v_rev == 0 and v_maint == 0 and v_exp == 0 and v_spares == 0:
+        v_adj = adj_by_vehicle.get(v.id) or 0
+        if v_rev == 0 and v_maint == 0 and v_exp == 0 and v_spares == 0 and v_adj == 0:
             continue
         # Same crew-payroll figure a single-vehicle Income Statement would
         # show for this vehicle (compute_income_statement(df, dt, v.id) above)
@@ -7086,12 +7269,12 @@ def compute_income_statement(df, dt, vehicle_id=None, include_vehicle_breakdown=
         # wages and disagree with that page's number for the same vehicle.
         _, v_wages, *_ = compute_payroll_earnings(df, dt, v.id)
         v_total_cost = v_maint + v_exp + v_spares + v_wages
-        v_net = v_rev - v_total_cost
+        v_net = v_rev - v_total_cost + v_adj
         vehicle_breakdown.append({
             # Spares bought from the in-house store for this vehicle count as
             # a maintenance cost, alongside logged maintenance-job spend.
             'vehicle': v, 'revenue': v_rev, 'maintenance': v_maint + v_spares,
-            'expenses': v_exp, 'wages': v_wages, 'net_profit': v_net,
+            'expenses': v_exp, 'wages': v_wages, 'adjustments': v_adj, 'net_profit': v_net,
             'margin': (v_net / v_rev * 100) if v_rev else 0,
         })
     vehicle_breakdown.sort(key=lambda r: r['net_profit'], reverse=True)
@@ -7132,6 +7315,8 @@ def compute_income_statement(df, dt, vehicle_id=None, include_vehicle_breakdown=
         maintenance_cost=maintenance_cost, vehicle_expenses=vehicle_expenses,
         general_expenses=general_expenses, total_expenses=total_expenses,
         statement_expenses=statement_expenses,
+        adjustments=adjustments, adjustments_total=adjustments_total,
+        profit_before_adjustments=profit_before_adjustments,
         net_profit=net_profit, profit_margin=profit_margin,
         vehicle_breakdown=vehicle_breakdown, expense_breakdown=expense_breakdown,
     )
@@ -7165,7 +7350,7 @@ def compute_income_statement_by_owner(df, dt):
     and revenue/maintenance/expenses/wages/net_profit/margin totals. Each
     vehicle's net_profit here matches what the Income Statement page shows
     for that same vehicle (revenue less maintenance, expenses and its own
-    crew's payroll) — only overhead that isn't attributable to any single
+    crew's payroll, plus or minus its prior-period adjustments) — only overhead that isn't attributable to any single
     vehicle (general/untagged expenses, and payroll for staff not tied to
     a vehicle's own DailyLog activity) stays out, so owner totals won't add
     up to the fleet-wide net_profit also returned here."""
@@ -7176,13 +7361,14 @@ def compute_income_statement_by_owner(df, dt):
         key = owner.id if owner else None
         g = groups.setdefault(key, {
             'owner': owner, 'vehicles': [],
-            'revenue': 0, 'maintenance': 0, 'expenses': 0, 'wages': 0, 'net_profit': 0,
+            'revenue': 0, 'maintenance': 0, 'expenses': 0, 'wages': 0, 'adjustments': 0, 'net_profit': 0,
         })
         g['vehicles'].append(row)
         g['revenue'] += row['revenue']
         g['maintenance'] += row['maintenance']
         g['expenses'] += row['expenses']
         g['wages'] += row['wages']
+        g['adjustments'] += row['adjustments']
         g['net_profit'] += row['net_profit']
     owner_breakdown = list(groups.values())
     for g in owner_breakdown:
@@ -8118,6 +8304,7 @@ def compute_consolidated_overview(df, dt):
     # compute_income_statement.
     _, payroll_commissions, _, _, _, _ = compute_payroll_earnings(df, dt)
     fleet_expenses = maintenance_cost + vehicle_expenses + general_expenses + spares_cost + payroll_commissions
+    fleet_adjustments = sum(a.signed_amount for a in income_adjustments_for(df, dt))
 
     daily_entries = FranchiseDailyIncome.query.filter(FranchiseDailyIncome.entry_date.between(df, dt)).all()
     weekly_entries = FranchiseWeeklyIncome.query.filter(FranchiseWeeklyIncome.week_start.between(df, dt)).all()
@@ -8132,17 +8319,18 @@ def compute_consolidated_overview(df, dt):
 
     segments = [
         {'name': 'Fleet Operations', 'revenue': gross_revenue, 'expenses': fleet_expenses,
-         'net_profit': gross_revenue - fleet_expenses,
+         'adjustments': fleet_adjustments, 'net_profit': gross_revenue - fleet_expenses + fleet_adjustments,
          'count': DailyLog.query.filter(DailyLog.log_date.between(df, dt)).count()},
         {'name': 'Franchise', 'revenue': franchise_income, 'expenses': franchise_expenses,
-         'net_profit': franchise_income - franchise_expenses,
+         'adjustments': 0, 'net_profit': franchise_income - franchise_expenses,
          'count': len(daily_entries) + len(weekly_entries)},
         {'name': 'Spares Store', 'revenue': store_revenue, 'expenses': store_cost,
-         'net_profit': store_revenue - store_cost, 'count': len(sales)},
+         'adjustments': 0, 'net_profit': store_revenue - store_cost, 'count': len(sales)},
     ]
     totals = {
         'revenue': sum(s['revenue'] for s in segments),
         'expenses': sum(s['expenses'] for s in segments),
+        'adjustments': sum(s['adjustments'] for s in segments),
         'net_profit': sum(s['net_profit'] for s in segments),
     }
     return segments, totals
@@ -8180,26 +8368,26 @@ def export_consolidated_excel():
     ws.append([f'Generated: {datetime.now().strftime("%Y-%m-%d %H:%M")} by {current_user.username}'])
     ws.append([])
 
-    headers = ['Segment', 'Entries', 'Revenue', 'Expenses', 'Net Profit']
+    headers = ['Segment', 'Entries', 'Revenue', 'Expenses', 'Adjustments', 'Net Profit']
     ws.append(headers)
     for cell in ws[ws.max_row]:
         cell.font = bold
 
     for s in segments:
-        ws.append([s['name'], s['count'], s['revenue'], s['expenses'], s['net_profit']])
+        ws.append([s['name'], s['count'], s['revenue'], s['expenses'], s['adjustments'], s['net_profit']])
         r = ws.max_row
-        for col in ('C', 'D', 'E'):
+        for col in ('C', 'D', 'E', 'F'):
             ws[f'{col}{r}'].number_format = money_fmt
 
     ws.append([])
-    ws.append(['TOTAL', '', totals['revenue'], totals['expenses'], totals['net_profit']])
+    ws.append(['TOTAL', '', totals['revenue'], totals['expenses'], totals['adjustments'], totals['net_profit']])
     r = ws.max_row
     for cell in ws[r]:
         cell.font = bold
-    for col in ('C', 'D', 'E'):
+    for col in ('C', 'D', 'E', 'F'):
         ws[f'{col}{r}'].number_format = money_fmt
 
-    for i, width in enumerate([22, 10, 16, 16, 16], start=1):
+    for i, width in enumerate([22, 10, 16, 16, 16, 16], start=1):
         ws.column_dimensions[get_column_letter(i)].width = width
 
     out = io.BytesIO()
@@ -8227,13 +8415,13 @@ def export_consolidated_pdf():
         Spacer(1, 10),
     ]
 
-    headers = ['Segment', 'Entries', 'Revenue', 'Expenses', 'Net Profit']
+    headers = ['Segment', 'Entries', 'Revenue', 'Expenses', 'Adjustments', 'Net Profit']
     data = [headers]
     for s in segments:
         data.append([s['name'], str(s['count']), f"${s['revenue']:,.2f}",
-                     f"${s['expenses']:,.2f}", f"${s['net_profit']:,.2f}"])
+                     f"${s['expenses']:,.2f}", adjustment_money(s['adjustments']), f"${s['net_profit']:,.2f}"])
     data.append(['TOTAL', '', f"${totals['revenue']:,.2f}",
-                 f"${totals['expenses']:,.2f}", f"${totals['net_profit']:,.2f}"])
+                 f"${totals['expenses']:,.2f}", adjustment_money(totals['adjustments']), f"${totals['net_profit']:,.2f}"])
     elements.append(_pdf_table(data))
 
     return _pdf_response(f'consolidated_{date_from_str}_to_{date_to_str}.pdf', elements)
@@ -8375,11 +8563,11 @@ def _full_pack_cover(df, dt, included):
 
 def _consolidated_overview_pdf(df, dt):
     segments, totals = compute_consolidated_overview(df, dt)
-    headers = ['Segment', 'Entries', 'Revenue', 'Expenses', 'Net Profit']
+    headers = ['Segment', 'Entries', 'Revenue', 'Expenses', 'Adjustments', 'Net Profit']
     data = [headers] + [[s['name'], str(s['count']), f"${s['revenue']:,.2f}",
-                         f"${s['expenses']:,.2f}", f"${s['net_profit']:,.2f}"] for s in segments]
+                         f"${s['expenses']:,.2f}", adjustment_money(s['adjustments']), f"${s['net_profit']:,.2f}"] for s in segments]
     data.append(['TOTAL', '', f"${totals['revenue']:,.2f}", f"${totals['expenses']:,.2f}",
-                f"${totals['net_profit']:,.2f}"])
+                adjustment_money(totals['adjustments']), f"${totals['net_profit']:,.2f}"])
     return _pdf_section('Consolidated Overview', f'Period: {df} to {dt} — Fleet, Franchise and Spares Store combined',
                         [_pdf_table(data)])
 
@@ -8395,10 +8583,17 @@ def _income_statement_pdf(df, dt, vehicle_id=None, vehicle_label=None):
     for name, amt in s['statement_expenses']:
         rows.append([f'  {name}', f"${amt:,.2f}"])
     rows.append(['Total Operating Expenses', f"${s['total_expenses']:,.2f}"])
+    bold_idx = {len(rows) - 1}
+    if s['adjustments']:
+        rows.append(['Profit Before Adjustments', f"${s['profit_before_adjustments']:,.2f}"])
+        rows.append(['  Prior-Period Adjustments (net)', adjustment_money(s['adjustments_total'])])
     rows.append(['NET PROFIT', f"${s['net_profit']:,.2f}"])
     rows.append(['Profit Margin', f"{s['profit_margin']:.1f}%"])
-    bold_idx = {len(rows) - 3, len(rows) - 2}
+    bold_idx.add(len(rows) - 2)
     flowables = [_pdf_statement_table(rows, bold_indices=bold_idx)]
+    if s['adjustments']:
+        flowables += [Spacer(1, 14), Paragraph('Prior-Period Adjustments', _pdf_styles()['Heading3']),
+                      Spacer(1, 6), _adjustments_pdf_table(s['adjustments'])]
 
     # Per-vehicle breakdown only makes sense fleet-wide — compute_income_statement's
     # vehicle_breakdown always lists every vehicle regardless of vehicle_id, and a
@@ -8406,10 +8601,10 @@ def _income_statement_pdf(df, dt, vehicle_id=None, vehicle_label=None):
     if not vehicle_id and s['vehicle_breakdown']:
         styles = _pdf_styles()
         flowables += [Spacer(1, 14), Paragraph('Per-Vehicle Breakdown', styles['Heading3']), Spacer(1, 6)]
-        headers = ['Vehicle', 'Revenue', 'Maintenance', 'Expenses', 'Wages', 'Net Profit', 'Margin']
+        headers = ['Vehicle', 'Revenue', 'Maintenance', 'Expenses', 'Wages', 'Adjustments', 'Net Profit', 'Margin']
         vdata = [headers] + [[
             v['vehicle'].registration, f"${v['revenue']:,.2f}", f"${v['maintenance']:,.2f}",
-            f"${v['expenses']:,.2f}", f"${v['wages']:,.2f}", f"${v['net_profit']:,.2f}", f"{v['margin']:.1f}%",
+            f"${v['expenses']:,.2f}", f"${v['wages']:,.2f}", adjustment_money(v['adjustments']), f"${v['net_profit']:,.2f}", f"{v['margin']:.1f}%",
         ] for v in s['vehicle_breakdown']]
         flowables.append(_pdf_table(vdata, bold_last_row=False))
     scope = vehicle_label if vehicle_id else 'fleet-wide'
@@ -8426,14 +8621,14 @@ def _income_statement_owner_flowables(g, styles, df, dt):
     (ZIP)" export, so a given owner's figures can never drift between the
     combined document and their own individual copy."""
     owner_label = g['owner'].name if g['owner'] else 'Unassigned (Company-owned)'
-    headers = ['Vehicle', 'Revenue', 'Maintenance', 'Expenses', 'Wages', 'Net Profit', 'Margin']
+    headers = ['Vehicle', 'Revenue', 'Maintenance', 'Expenses', 'Wages', 'Adjustments', 'Net Profit', 'Margin']
     flowables = [Paragraph(f'{owner_label} — {g["vehicle_count"]} vehicle(s)', styles['Heading3']), Spacer(1, 4)]
     vdata = [headers] + [[
         v['vehicle'].registration, f"${v['revenue']:,.2f}", f"${v['maintenance']:,.2f}",
-        f"${v['expenses']:,.2f}", f"${v['wages']:,.2f}", f"${v['net_profit']:,.2f}", f"{v['margin']:.1f}%",
+        f"${v['expenses']:,.2f}", f"${v['wages']:,.2f}", adjustment_money(v['adjustments']), f"${v['net_profit']:,.2f}", f"{v['margin']:.1f}%",
     ] for v in g['vehicles']]
     vdata.append(['TOTAL', f"${g['revenue']:,.2f}", f"${g['maintenance']:,.2f}",
-                  f"${g['expenses']:,.2f}", f"${g['wages']:,.2f}", f"${g['net_profit']:,.2f}", f"{g['margin']:.1f}%"])
+                  f"${g['expenses']:,.2f}", f"${g['wages']:,.2f}", adjustment_money(g['adjustments']), f"${g['net_profit']:,.2f}", f"{g['margin']:.1f}%"])
     flowables.append(_pdf_table(vdata))
 
     item_headers = ['Date', 'Source', 'Description', 'Amount']
@@ -8447,6 +8642,12 @@ def _income_statement_owner_flowables(g, styles, df, dt):
             i['date'].strftime('%d %b %Y'), i['source'], i['description'], f"${i['amount']:,.2f}",
         ] for i in items]
         flowables.append(_pdf_table(idata, bold_last_row=False))
+    for v in g['vehicles']:
+        adjustments = income_adjustments_for(df, dt, v['vehicle'].id)
+        if adjustments:
+            flowables += [Spacer(1, 8),
+                          Paragraph(f'{v["vehicle"].registration} — Prior-Period Adjustments', styles['Heading4']),
+                          _adjustments_pdf_table(adjustments)]
     return flowables, owner_label
 
 
@@ -8463,7 +8664,8 @@ def _income_statement_by_owner_pdf(df, dt):
     flowables.append(_pdf_statement_table(
         [['GRAND TOTAL (vehicle-attributable, all owners)', f"${grand_net:,.2f}"]], bold_indices=(0,)))
     note = ('Each vehicle\'s Net Profit matches the fleet-wide Income Statement for that vehicle '
-            '(revenue less maintenance, expenses and its own crew wages). General overhead not tied '
+            '(revenue less maintenance, expenses and its own crew wages, plus or minus prior-period adjustments). '
+            'General overhead not tied '
             'to any one vehicle is not split across owners; see the fleet-wide Income Statement for that. '
             'Itemized Expenses excludes Wages, which is computed crew payroll commission rather than '
             'individually-booked rows.')
@@ -8478,7 +8680,8 @@ def _income_statement_owner_pdf_bytes(g, df, dt):
     styles = _pdf_styles()
     flowables, owner_label = _income_statement_owner_flowables(g, styles, df, dt)
     note = ('This owner\'s vehicles only — each vehicle\'s Net Profit matches the fleet-wide Income '
-            'Statement for that vehicle (revenue less maintenance, expenses and its own crew wages).')
+            'Statement for that vehicle (revenue less maintenance, expenses and its own crew wages, plus or '
+            'minus prior-period adjustments).')
     elements = _pdf_section(f'Income Statement — {owner_label}', f'Period: {df} to {dt}', flowables, note=note)
     out = io.BytesIO()
     doc = SimpleDocTemplate(out, pagesize=landscape(A4), leftMargin=14 * mm, rightMargin=14 * mm,
@@ -10029,17 +10232,26 @@ def export_income():
     for name, amt in s['statement_expenses']:
         w.writerow([f'Less: {name}', f'{amt:.2f}'])
     w.writerow(['Total Operating Expenses', f"{s['total_expenses']:.2f}"])
+    if s['adjustments']:
+        w.writerow(['Profit Before Adjustments', f"{s['profit_before_adjustments']:.2f}"])
+        w.writerow(['Prior-Period Adjustments (net)', f"{s['adjustments_total']:.2f}"])
     w.writerow(['NET PROFIT', f"{s['net_profit']:.2f}"])
     w.writerow(['Profit Margin', f"{s['profit_margin']:.1f}%"])
+
+    if s['adjustments']:
+        w.writerow([])
+        w.writerow(['PRIOR-PERIOD ADJUSTMENTS'])
+        _write_adjustments_csv(w, s['adjustments'])
 
     # Per-vehicle breakdown only makes sense fleet-wide — see _income_statement_pdf.
     if not vehicle_id and s['vehicle_breakdown']:
         w.writerow([])
         w.writerow(['PER-VEHICLE BREAKDOWN'])
-        w.writerow(['Vehicle', 'Revenue', 'Maintenance', 'Expenses', 'Wages', 'Net Profit', 'Margin'])
+        w.writerow(['Vehicle', 'Revenue', 'Maintenance', 'Expenses', 'Wages', 'Adjustments', 'Net Profit', 'Margin'])
         for row in s['vehicle_breakdown']:
             w.writerow([row['vehicle'].registration, f"{row['revenue']:.2f}", f"{row['maintenance']:.2f}",
-                        f"{row['expenses']:.2f}", f"{row['wages']:.2f}", f"{row['net_profit']:.2f}",
+                        f"{row['expenses']:.2f}", f"{row['wages']:.2f}", f"{row['adjustments']:.2f}",
+                        f"{row['net_profit']:.2f}",
                         f"{row['margin']:.1f}%"])
 
     out.seek(0)
@@ -10106,7 +10318,8 @@ def export_income_by_owner():
     w.writerow([f'Period: {df_str} to {dt_str}'])
     w.writerow([f'Generated: {datetime.now().strftime("%Y-%m-%d %H:%M")} by {current_user.username}'])
     w.writerow(['Note: each vehicle\'s Net Profit matches the fleet-wide Income Statement for that vehicle',
-                '(revenue less maintenance, expenses and its own crew wages). General overhead not tied to',
+                '(revenue less maintenance, expenses and its own crew wages, plus or minus prior-period',
+                'adjustments). General overhead not tied to',
                 'any one vehicle is not split across owners; see the fleet-wide Income Statement for that.',
                 'Itemized Expenses excludes Wages, which is computed crew payroll commission rather than',
                 'individually-booked rows.'])
@@ -10116,12 +10329,14 @@ def export_income_by_owner():
     for g in s['owner_breakdown']:
         owner_label = g['owner'].name if g['owner'] else 'Unassigned (Company-owned)'
         w.writerow([f'OWNER: {owner_label}', f'{g["vehicle_count"]} vehicle(s)'])
-        w.writerow(['Vehicle', 'Revenue (USD)', 'Maintenance (USD)', 'Expenses (USD)', 'Wages (USD)', 'Net Profit (USD)', 'Margin'])
+        w.writerow(['Vehicle', 'Revenue (USD)', 'Maintenance (USD)', 'Expenses (USD)', 'Wages (USD)', 'Adjustments (USD)',
+                    'Net Profit (USD)', 'Margin'])
         for v in g['vehicles']:
             w.writerow([v['vehicle'].registration, f"{v['revenue']:.2f}", f"{v['maintenance']:.2f}",
-                        f"{v['expenses']:.2f}", f"{v['wages']:.2f}", f"{v['net_profit']:.2f}", f"{v['margin']:.1f}%"])
+                        f"{v['expenses']:.2f}", f"{v['wages']:.2f}", f"{v['adjustments']:.2f}",
+                        f"{v['net_profit']:.2f}", f"{v['margin']:.1f}%"])
         w.writerow(['TOTAL', f"{g['revenue']:.2f}", f"{g['maintenance']:.2f}", f"{g['expenses']:.2f}",
-                    f"{g['wages']:.2f}", f"{g['net_profit']:.2f}", f"{g['margin']:.1f}%"])
+                    f"{g['wages']:.2f}", f"{g['adjustments']:.2f}", f"{g['net_profit']:.2f}", f"{g['margin']:.1f}%"])
         w.writerow([])
 
         for v in g['vehicles']:
@@ -10133,6 +10348,12 @@ def export_income_by_owner():
             for i in items:
                 w.writerow([f'  {i["date"]}', i['source'], i['description'], f"{i['amount']:.2f}"])
             w.writerow([])
+        for v in g['vehicles']:
+            adjustments = income_adjustments_for(df, dt, v['vehicle'].id)
+            if adjustments:
+                w.writerow([f'  {v["vehicle"].registration} — Prior-Period Adjustments'])
+                _write_adjustments_csv(w, adjustments)
+                w.writerow([])
         grand_net += g['net_profit']
 
     w.writerow(['GRAND TOTAL (vehicle-attributable, all owners)', f'{grand_net:.2f}'])
@@ -10773,6 +10994,111 @@ def owner_drawing_delete(did):
     db.session.commit()
     flash('Owner drawing deleted.', 'warning')
     return redirect(url_for('capital_list'))
+
+
+# ─────────────────────────────────────────────────────────────
+# Finance Ledger: Income Statement Adjustments (prior-period corrections)
+# ─────────────────────────────────────────────────────────────
+def _read_income_adjustment_form(form):
+    """Validated IncomeAdjustment column values from the form — shared by
+    submission, approval and editing so all apply the same rules."""
+    effect = form.get('effect')
+    if effect not in ('add', 'subtract'):
+        raise ValueError('Choose whether the adjustment adds to or subtracts from profit.')
+    transaction_date = parse_date(form.get('transaction_date'))
+    recorded_date = parse_date(form.get('recorded_date'))
+    if not transaction_date or not recorded_date:
+        raise ValueError('Both the actual transaction date and the recorded date are required.')
+    if transaction_date >= recorded_date:
+        raise ValueError('The actual transaction date must be before the date the adjustment is recorded.')
+    description = (form.get('description') or '').strip()
+    if not description:
+        raise ValueError('Describe the error being corrected.')
+    vehicle_id = form_int(form, 'vehicle_id', required=False)
+    if vehicle_id and not Vehicle.query.filter_by(id=vehicle_id).first():
+        raise ValueError('Selected vehicle not found.')
+    return dict(effect=effect, amount=form_float(form, 'amount', min_value=0.01),
+                transaction_date=transaction_date, recorded_date=recorded_date,
+                vehicle_id=vehicle_id, description=description)
+
+
+def _summarize_income_adjustment_form(form, created_by):
+    values = _read_income_adjustment_form(form)
+    vehicle = Vehicle.query.filter_by(id=values['vehicle_id']).first() if values['vehicle_id'] else None
+    details = [('Actual date', values['transaction_date'].strftime('%Y-%m-%d')),
+               ('Recorded in', values['recorded_date'].strftime('%Y-%m-%d'))]
+    if vehicle:
+        details.append(('Vehicle', vehicle.registration))
+    label = 'Subtract from profit' if values['effect'] == 'subtract' else 'Add to profit'
+    return ({'details': details, 'lines': [{'label': label, 'description': values['description'],
+                                            'amount': values['amount']}]}, values['amount'])
+
+
+def _post_income_adjustment_from_form(form, created_by):
+    """Writes an approved adjustment to the books (caller commits)."""
+    a = IncomeAdjustment(created_by=created_by, **_read_income_adjustment_form(form))
+    db.session.add(a)
+    db.session.flush()
+    log_audit('CREATE', 'income_adjustments', a.id,
+              f'Income adjustment of {a.signed_amount:+.2f} for {a.transaction_date}, recorded {a.recorded_date}')
+    touch_sync_fields(a)
+    return [a]
+
+
+def _income_adjustment_return_url(recorded_date):
+    """The income statement for the month the adjustment is recorded in —
+    or Approvals for finance users who can't open reports."""
+    if not current_user.has_permission('reports'):
+        return url_for('approvals')
+    return url_for('report_income', date_from=recorded_date.replace(day=1), date_to=_last_day_of_month(recorded_date))
+
+
+@app.route('/finance/income-adjustments/add', methods=['GET', 'POST'])
+@login_required
+@permission_required('finance')
+@handle_form_errors
+def income_adjustment_add():
+    if request.method == 'POST':
+        submit_posting_for_approval('income_adjustment', request.form)
+        db.session.commit()
+        return redirect(_income_adjustment_return_url(parse_date(request.form['recorded_date'])))
+    values = {'recorded_date': query_single_date('recorded_date').strftime('%Y-%m-%d'),
+              'vehicle_id': request.args.get('vehicle_id', '')}
+    return render_template('finance/income_adjustment_form.html', values=values,
+                           vehicles=Vehicle.query.order_by(Vehicle.registration).all())
+
+
+@app.route('/finance/income-adjustments/<int:aid>/edit', methods=['GET', 'POST'])
+@login_required
+@admin_required
+@handle_form_errors
+def income_adjustment_edit(aid):
+    a = IncomeAdjustment.query.filter_by(id=aid).first_or_404()
+    if request.method == 'POST':
+        before = a.signed_amount
+        for field, value in _read_income_adjustment_form(request.form).items():
+            setattr(a, field, value)
+        log_audit('UPDATE', 'income_adjustments', a.id,
+                  f'Updated income adjustment: {before:+.2f} -> {a.signed_amount:+.2f}')
+        touch_sync_fields(a)
+        db.session.commit()
+        flash('Adjustment updated.', 'success')
+        return redirect(_income_adjustment_return_url(a.recorded_date))
+    return render_template('finance/income_adjustment_form.html', adjustment=a, values=a,
+                           vehicles=Vehicle.query.order_by(Vehicle.registration).all())
+
+
+@app.route('/finance/income-adjustments/<int:aid>/delete', methods=['POST'])
+@login_required
+@admin_required
+def income_adjustment_delete(aid):
+    a = IncomeAdjustment.query.filter_by(id=aid).first_or_404()
+    log_audit('DELETE', 'income_adjustments', aid, f'Deleted income adjustment of {a.signed_amount:+.2f}')
+    a.deleted_at = datetime.now(timezone.utc)
+    touch_sync_fields(a)
+    db.session.commit()
+    flash('Adjustment deleted.', 'warning')
+    return redirect(_income_adjustment_return_url(a.recorded_date))
 
 
 # ─────────────────────────────────────────────────────────────
@@ -14399,7 +14725,7 @@ def inject_pending_franchise_vehicles_count():
 
 
 # ─────────────────────────────────────────────────────────────
-# Approvals — maker-checker for Expenses and Spares Store purchases
+# Approvals — maker-checker for Expenses, Spares Store purchases and income adjustments
 # ─────────────────────────────────────────────────────────────
 # kind -> what it is, who may approve it, and how it's summarized for
 # review (at submission) and written to the books (on approval). Both
@@ -14421,6 +14747,14 @@ POSTING_KINDS = {
         'summarize': lambda form, uid: _summarize_store_purchases_form(form, uid),
         'post': lambda form, uid: _post_store_purchases_from_form(form, uid),
         'table': 'store_purchases',
+    },
+    'income_adjustment': {
+        'label': 'Income Adjustment',
+        'permission': 'finance',
+        'list_endpoint': 'report_income',
+        'summarize': lambda form, uid: _summarize_income_adjustment_form(form, uid),
+        'post': lambda form, uid: _post_income_adjustment_from_form(form, uid),
+        'table': 'income_adjustments',
     },
 }
 
@@ -14670,6 +15004,9 @@ def approval_edit(pid):
         return redirect(url_for('approvals'))
 
     payload = json.loads(posting.payload)
+    if posting.kind == 'income_adjustment':
+        return render_template('finance/income_adjustment_form.html', pending=posting, values=payload,
+                               vehicles=Vehicle.query.order_by(Vehicle.registration).all())
     lines = _posting_form_lines(posting.kind, payload)
     if posting.kind == 'expense':
         headings = ExpenseCategory.query.filter_by(parent_id=None).order_by(ExpenseCategory.name).all()
@@ -15051,6 +15388,10 @@ SYNC_MODELS = {
     'owner_drawings': (OwnerDrawing, (
         'amount', 'drawing_date', 'notes', 'created_by', 'created_at', 'deleted_at',
     ), {}),
+    'income_adjustments': (IncomeAdjustment, (
+        'effect', 'amount', 'transaction_date', 'recorded_date', 'description',
+        'created_by', 'created_at', 'deleted_at',
+    ), {'vehicle_id': 'vehicles'}),
     'budgets': (Budget, (
         'category', 'month', 'amount', 'created_by', 'created_at', 'deleted_at',
     ), {}),
@@ -15070,7 +15411,7 @@ SYNC_MODELS = {
 SYNC_TABLE_ORDER = [
     'owners', 'vehicles', 'routes', 'spare_parts', 'expense_categories', 'franchise_vehicles',
     'franchise_expense_categories',
-    'loans', 'payables', 'receivables', 'capital_contributions', 'owner_drawings', 'budgets',
+    'loans', 'payables', 'receivables', 'capital_contributions', 'owner_drawings', 'income_adjustments', 'budgets',
     'drivers', 'expenses', 'store_purchases', 'vehicle_documents', 'maintenance_schedules',
     'franchise_daily_income', 'franchise_weekly_income', 'franchise_collections',
     'franchise_operational_expenses',
@@ -15092,7 +15433,7 @@ DANGER_ZONE_MODULES = [
     ('fleet', 'Fleet & Compliance', ['vehicles', 'owners', 'drivers', 'routes', 'vehicle_documents', 'maintenance_schedules']),
     ('ledger', 'Daily Transactions (Crew Ledger)', ['daily_logs', 'driver_deposits']),
     ('operations', 'Operations (Fuel & Maintenance Logs)', ['fuel_logs', 'maintenance_logs']),
-    ('finance', 'Finance Ledger', ['loans', 'loan_payments', 'payables', 'receivables', 'capital_contributions', 'owner_drawings', 'budgets', 'expenses', 'expense_categories', 'commission_payments', 'payroll_deductions']),
+    ('finance', 'Finance Ledger', ['loans', 'loan_payments', 'payables', 'receivables', 'capital_contributions', 'owner_drawings', 'income_adjustments', 'budgets', 'expenses', 'expense_categories', 'commission_payments', 'payroll_deductions']),
     ('store', 'Spares Store', ['spare_parts', 'store_purchases', 'store_sales', 'store_adjustments',
                                'store_customers', 'store_customer_payments']),
 ]
@@ -15109,7 +15450,7 @@ DANGER_ZONE_TABLE_LABELS = {
     'daily_logs': 'Daily Logs', 'fuel_logs': 'Fuel Logs', 'maintenance_logs': 'Maintenance Logs',
     'loans': 'Loans', 'loan_payments': 'Loan Payments', 'payables': 'Payables',
     'receivables': 'Receivables', 'capital_contributions': 'Capital Contributions',
-    'owner_drawings': 'Owner Drawings', 'budgets': 'Budgets', 'expenses': 'Expenses',
+    'owner_drawings': 'Owner Drawings', 'income_adjustments': 'Income Adjustments', 'budgets': 'Budgets', 'expenses': 'Expenses',
     'expense_categories': 'Expense Categories', 'commission_payments': 'Commission Payments',
     'payroll_deductions': 'Payroll Deductions',
     'spare_parts': 'Spare Parts', 'store_purchases': 'Store Purchases', 'store_sales': 'Store Sales',
@@ -15149,6 +15490,7 @@ _DANGER_ZONE_LABEL_FIELDS = {
     'receivables': ('client_name', 'amount'),
     'capital_contributions': ('contributor', 'amount'),
     'owner_drawings': ('drawing_date', 'amount'),
+    'income_adjustments': ('recorded_date', 'effect', 'amount', 'description'),
     'budgets': ('category', 'month', 'amount'),
     'loan_payments': ('payment_date', 'amount'),
     'commission_payments': ('payment_date', 'amount'),
@@ -15900,11 +16242,15 @@ def _wa_consolidated(tokens):
         lines.append(f"*{s['name']}*  ({s['count']} entries)")
         lines.append(f"  Revenue: {_wa_money(s['revenue'])}")
         lines.append(f"  Expenses: {_wa_money(s['expenses'])}")
+        if s['adjustments']:
+            lines.append(f"  Prior-period adjustments: {adjustment_money(s['adjustments'])}")
         lines.append(f"  Net: {_wa_money(s['net_profit'])}")
     lines.append('')
     lines.append('*TOTAL*')
     lines.append(f"  Revenue: {_wa_money(totals['revenue'])}")
     lines.append(f"  Expenses: {_wa_money(totals['expenses'])}")
+    if totals['adjustments']:
+        lines.append(f"  Prior-period adjustments: {adjustment_money(totals['adjustments'])}")
     lines.append(f"  Net Profit: {_wa_money(totals['net_profit'])}")
     return '\n'.join(lines)
 
@@ -15917,6 +16263,9 @@ def _wa_income(tokens):
     for name, amt in stmt['statement_expenses']:
         lines.append(f'  {name}: {_wa_money(amt)}')
     lines.append(f"Total Expenses: {_wa_money(stmt['total_expenses'])}")
+    for a in stmt['adjustments']:
+        lines.append(f"  Adjustment ({a.transaction_date}, recorded {a.recorded_date}) "
+                     f"{a.description}: {adjustment_money(a.signed_amount)}")
     lines.append(f"*Net Profit: {_wa_money(stmt['net_profit'])}* ({stmt['profit_margin']:.1f}% margin)")
     top = stmt['vehicle_breakdown'][:5]
     if top:

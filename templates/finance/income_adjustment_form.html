@@ -1,0 +1,68 @@
+{% extends 'base.html' %}
+{% set heading = 'Edit Pending Adjustment' if pending else ('Edit Adjustment' if adjustment else 'Add Adjustment') %}
+{% block title %}{{ heading }}{% endblock %}
+{% block page_title %}{{ heading }}{% endblock %}
+
+{% block content %}
+{% set back_url = url_for('approvals') if pending or not current_user.has_permission('reports') else url_for('report_income') %}
+<div class="page-header">
+  <div>
+    <h1>{{ heading }}</h1>
+    <div class="subtitle">Corrects an error from an earlier period on the income statement of the period it is recorded in</div>
+  </div>
+  <a href="{{ back_url }}" class="btn btn-outline"><i data-feather="arrow-left"></i> Back</a>
+</div>
+
+<div class="card">
+  <div class="card-body">
+    <form method="POST">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="form-grid mb-16">
+        <div class="form-group">
+          <label>Effect on Net Profit<span class="req">*</span></label>
+          <select name="effect" required>
+            <option value="">Choose…</option>
+            <option value="add" {% if values.effect == 'add' %}selected{% endif %}>Add to profit</option>
+            <option value="subtract" {% if values.effect == 'subtract' %}selected{% endif %}>Subtract from profit</option>
+          </select>
+          <div class="form-hint">Add for missed income or an overstated expense. Subtract for a missed expense or overstated income.</div>
+        </div>
+        <div class="form-group">
+          <label>Amount (USD)<span class="req">*</span></label>
+          <input type="number" name="amount" step="any" min="0.01" required placeholder="0.00" value="{{ values.amount or '' }}">
+        </div>
+        <div class="form-group">
+          <label>Actual Transaction Date<span class="req">*</span></label>
+          <input type="date" name="transaction_date" required value="{{ values.transaction_date or '' }}">
+          <div class="form-hint">When the original transaction really happened.</div>
+        </div>
+        <div class="form-group">
+          <label>Recorded Date<span class="req">*</span></label>
+          <input type="date" name="recorded_date" required value="{{ values.recorded_date or '' }}">
+          <div class="form-hint">Decides which period's net profit changes.</div>
+        </div>
+        <div class="form-group">
+          <label>Vehicle (optional)</label>
+          <select name="vehicle_id">
+            <option value="">Not vehicle-specific</option>
+            {% for v in vehicles %}
+            <option value="{{ v.id }}" {% if values.vehicle_id|string == v.id|string %}selected{% endif %}>{{ v.registration }}</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+      <div class="form-group mb-16">
+        <label>Description<span class="req">*</span></label>
+        <textarea name="description" rows="2" required placeholder="What was wrong, and what this corrects">{{ values.description or '' }}</textarea>
+      </div>
+      {% if not adjustment and not pending %}
+      <div class="form-hint mb-16">A second user has to approve this before it affects net profit.</div>
+      {% endif %}
+      <div class="btn-group">
+        <button type="submit" class="btn btn-primary"><i data-feather="save"></i> {{ 'Save' if adjustment or pending else 'Submit for Approval' }}</button>
+        <a href="{{ back_url }}" class="btn btn-outline">Cancel</a>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
